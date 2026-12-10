@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -28,6 +29,7 @@ struct LlamaHandle {
     llama_context * ctx = nullptr;
     const llama_vocab * vocab = nullptr;
     int32_t n_batch = 512;
+    std::vector<llama_token> cached_tokens;
     std::mutex mu;
 };
 
@@ -122,7 +124,7 @@ Java_dev_voicelauncher_agent_LlamaEngine_nativeComplete(
         }
     }
 
-    llama_memory_clear(llama_get_memory(h->ctx), true);
+    const auto t_start = std::chrono::steady_clock::now();
 
     int32_t n_est = static_cast<int32_t>(prompt.size()) + 16;
     std::vector<llama_token> tokens(n_est);
@@ -151,8 +153,27 @@ Java_dev_voicelauncher_agent_LlamaEngine_nativeComplete(
     }
     tokens.resize(static_cast<size_t>(n_tokens));
 
-    // Prefill in chunks of n_batch.
-    for (int32_t off = 0; off < n_tokens; off += h->n_batch) {
+    // Reuse KV cache for the longest matching prefix (system prompt + goal) across steps!
+    int32_t lcp = 0;
+    const int32_t max_common = std::min(static_cast<int32_t>(h->cached_tokens.size()), n_tokens);
+    while (lcp < max_common && h->cached_tokens[lcp] == tokens[lcp]) {
+        ++lcp;
+    }
+    if (lcp >= n_tokens) {
+        lcp = std::max(0, n_tokens - 1);
+    }
+
+    llama_memory_t mem = llama_get_memory(h->ctx);
+    if (lcp == 0) {
+        llama_memory_clear(mem, true);
+    } else if (!llama_memory_seq_rm(mem, 0, lcp, -1)) {
+        llama_memory_clear(mem, true);
+        lcp = 0;
+    }
+    h->cached_tokens.resize(static_cast<size_t>(lcp));
+
+    // Prefill only the new suffix tokens in chunks of n_batch.
+    for (int32_t off = lcp; off < n_tokens; off += h->n_batch) {
         if (g_cancel_requested.load(std::memory_order_relaxed)) {
             return env->NewStringUTF("");
         }
@@ -160,9 +181,14 @@ Java_dev_voicelauncher_agent_LlamaEngine_nativeComplete(
         llama_batch batch = llama_batch_get_one(tokens.data() + off, chunk);
         if (llama_decode(h->ctx, batch) != 0) {
             LOGE("llama_decode failed or aborted during prefill at offset %d", off);
+            llama_memory_clear(mem, true);
+            h->cached_tokens.clear();
             return env->NewStringUTF("");
         }
     }
+    h->cached_tokens = tokens;
+
+    const auto t_prefill = std::chrono::steady_clock::now();
 
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     llama_sampler * smpl = llama_sampler_chain_init(sparams);
@@ -180,6 +206,7 @@ Java_dev_voicelauncher_agent_LlamaEngine_nativeComplete(
     out.reserve(256);
     int32_t limit = maxTokens > 0 ? maxTokens : 96;
     char piece[256];
+    int32_t gen_tokens = 0;
 
     for (int32_t step = 0; step < limit; ++step) {
         if (g_cancel_requested.load(std::memory_order_relaxed)) {
@@ -193,12 +220,21 @@ Java_dev_voicelauncher_agent_LlamaEngine_nativeComplete(
         if (n > 0) {
             out.append(piece, static_cast<size_t>(n));
         }
+        gen_tokens++;
+        h->cached_tokens.push_back(tok);
         llama_batch next = llama_batch_get_one(&tok, 1);
         if (llama_decode(h->ctx, next) != 0) {
             LOGE("llama_decode failed during generation step %d", step);
             break;
         }
     }
+
+    const auto t_end = std::chrono::steady_clock::now();
+    const auto prefill_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_prefill - t_start).count();
+    const auto decode_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_prefill).count();
+    LOGI("Step timing: cached=%d new=%d prefill=%lldms gen=%d decode=%lldms",
+         lcp, n_tokens - lcp, static_cast<long long>(prefill_ms),
+         gen_tokens, static_cast<long long>(decode_ms));
 
     llama_sampler_free(smpl);
     return env->NewStringUTF(out.c_str());

@@ -98,7 +98,7 @@ class ScreenAgentController(
         onStatus("モデル読込中…")
 
         val engine = try {
-            LlamaEngine(modelFile)
+            LlamaEngine(modelFile, nCtx = 1024)
         } catch (t: Throwable) {
             if (!isActive) throw CancellationException()
             logLine("Load failed: ${t.message}")
@@ -109,7 +109,7 @@ class ScreenAgentController(
         try {
             for (step in 1..MAX_STEPS) {
                 if (!isActive) throw CancellationException()
-                val snap = service.captureSnapshot()
+                val snap = service.captureSnapshot(maxElements = 35)
                 if (snap == null) {
                     delay(400)
                     continue
