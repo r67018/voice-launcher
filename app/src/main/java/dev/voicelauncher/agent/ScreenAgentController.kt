@@ -158,7 +158,7 @@ class ScreenAgentController(
                 // Wait briefly if the app is mid-transition (empty tree or Loading spinner)
                 var snap = service.captureSnapshot(maxElements = 35)
                 var waitTries = 0
-                while (waitTries < 3 && (snap == null || isLoadingSnapshot(snap))) {
+                while (waitTries < 6 && (snap == null || isLoadingSnapshot(snap))) {
                     onStatus("画面読み込み待ち…")
                     delay(650)
                     if (!isActive) throw CancellationException()
@@ -255,6 +255,10 @@ class ScreenAgentController(
                         }
                         if (!el.editable) {
                             history.add("type($id '${el.label.take(20)}') -> REJECTED (not editable; use 'type' ONLY on role=edit, or tap Search first)")
+                            continue
+                        }
+                        if (text.isNotBlank() && el.label.contains(text.trim())) {
+                            history.add("type($id) -> ALREADY_TYPED (text is already in this field; tap the Send/Submit/Search button instead!)")
                             continue
                         }
                         onStatus("入力中…")
@@ -504,7 +508,7 @@ Available actions:
 Rules:
 1. To open an app, ALWAYS call {"act":"open_app","text":"<short app name>"} directly (use a name from Matching installed apps when shown). NEVER tap or scroll the home launcher / app drawer.
 2. For Android system settings (e.g. wireless debugging -> developer, Wi-Fi -> wifi, Bluetooth -> bluetooth), use open_settings directly first.
-3. Use "type" ONLY on elements whose role is "edit" (never on "btn" or "item"). If an "edit" box for the target chat/search is already visible (e.g. "Ask ..."), use "type" directly on that "edit" ID — do NOT tap the top header title! To search when no "edit" box is visible, tap the Search tab/button first.
+3. Use "type" ONLY on elements whose role is "edit" (never on "btn" or "item"). If an "edit" box for the target chat/search is already visible (e.g. "Ask ..."), use "type" directly on that "edit" ID — do NOT tap the top header title! Once your text is already in the "edit" box, do NOT "type" again — tap the Send/送信/Search button to submit it. To search when no "edit" box is visible, tap the Search tab/button first.
 4. NEVER invent an ID not shown in Current screen. If you landed on the wrong screen (e.g. profile/settings with no input box) or see [NO SCREEN CHANGE], use {"act":"back"} or pick a different element.
 5. If the target switch is already in the desired state ([ON]/[OFF]) or the goal is achieved, immediately return {"act":"done","reason":"..."}.
 6. Output ONLY valid JSON."""
