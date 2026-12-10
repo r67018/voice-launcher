@@ -30,6 +30,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.PopupWindow
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
@@ -150,8 +151,8 @@ class MainActivity : ComponentActivity() {
                 appDrawerView.close(immediate = true)
                 launchApp(app.packageName)
             },
-            onAppLongPressed = { app ->
-                showPinMenu(app)
+            onAppLongPressed = { app, rx, ry ->
+                showPinMenu(app, rx, ry)
             },
             onDismiss = {
                 closeAppDrawer()
@@ -287,13 +288,10 @@ class MainActivity : ComponentActivity() {
         renderPinnedApps()
     }
 
-    private fun showPinMenu(app: LaunchableApp) {
+    private fun showPinMenu(app: LaunchableApp, touchRawX: Float, touchRawY: Float) {
         val density = resources.displayMetrics.density
         val pinned = isAppPinned(app.packageName)
-        val dialog = Dialog(this).apply {
-            requestWindowFeature(Window.FEATURE_NO_TITLE)
-            window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        }
+        lateinit var popup: PopupWindow
 
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -301,22 +299,23 @@ class MainActivity : ComponentActivity() {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = 18f * density
                 setColor(Color.rgb(28, 28, 30))
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.argb(40, 255, 255, 255))
             }
             setPadding(
                 (20 * density).toInt(),
+                (18 * density).toInt(),
                 (20 * density).toInt(),
-                (20 * density).toInt(),
-                (14 * density).toInt(),
+                (12 * density).toInt(),
             )
-            minimumWidth = (260 * density).toInt()
+            minimumWidth = (240 * density).toInt()
         }
 
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, (16 * density).toInt())
+            setPadding(0, 0, 0, (14 * density).toInt())
         }
-        val iconSize = (32 * density).toInt()
+        val iconSize = (30 * density).toInt()
         val iconView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             val icon = appDrawerView.getCachedIcon(app.packageName)
@@ -382,7 +381,7 @@ class MainActivity : ComponentActivity() {
             label = if (pinned) "お気に入りから外す" else "お気に入りに追加",
         ) {
             togglePinApp(app.packageName)
-            dialog.dismiss()
+            popup.dismiss()
         }
         card.addView(
             favRow,
@@ -403,7 +402,7 @@ class MainActivity : ComponentActivity() {
                 iconRes = R.drawable.ic_delete_outline,
                 label = "アンインストール",
             ) {
-                dialog.dismiss()
+                popup.dismiss()
                 val uninstallIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.packageName}"))
                 startActivity(uninstallIntent)
             }
@@ -416,8 +415,43 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-        dialog.setContentView(card)
-        dialog.show()
+        val dm = resources.displayMetrics
+        val screenW = dm.widthPixels
+        val screenH = dm.heightPixels
+        val margin = (16 * density).toInt()
+        val topSafe = (48 * density).toInt()
+        val bottomSafe = (24 * density).toInt()
+        val gap = (18 * density).toInt()
+
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec((screenW - margin * 2).coerceAtLeast(1), View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(screenH, View.MeasureSpec.AT_MOST),
+        )
+        val cardW = card.measuredWidth
+        val cardH = card.measuredHeight
+
+        val anchorX = if (touchRawX > 0f) touchRawX.toInt() else screenW / 2
+        val anchorY = if (touchRawY > 0f) touchRawY.toInt() else screenH / 2
+        val targetX = (anchorX - cardW / 2).coerceIn(margin, (screenW - cardW - margin).coerceAtLeast(margin))
+        val aboveY = anchorY - cardH - gap
+        val belowY = anchorY + gap * 2
+        val targetY = if (aboveY >= topSafe) {
+            aboveY
+        } else {
+            belowY.coerceAtMost((screenH - cardH - bottomSafe).coerceAtLeast(topSafe))
+        }
+
+        popup = PopupWindow(
+            card,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            true,
+        ).apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            isOutsideTouchable = true
+            elevation = 16f * density
+            showAtLocation(window.decorView, Gravity.NO_GRAVITY, targetX, targetY)
+        }
     }
 
     private fun renderPinnedApps() {
@@ -480,11 +514,20 @@ class MainActivity : ComponentActivity() {
                     labelView,
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                 )
+                var touchRawX = 0f
+                var touchRawY = 0f
+                setOnTouchListener { _, event ->
+                    if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE) {
+                        touchRawX = event.rawX
+                        touchRawY = event.rawY
+                    }
+                    false
+                }
                 setOnClickListener {
                     launchApp(app.packageName)
                 }
                 setOnLongClickListener {
-                    showPinMenu(app)
+                    showPinMenu(app, touchRawX, touchRawY)
                     true
                 }
             }

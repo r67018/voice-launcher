@@ -29,7 +29,7 @@ class AppDrawerView(
     private val scope: CoroutineScope,
     private val isPinned: (String) -> Boolean,
     private val onAppSelected: (LaunchableApp) -> Unit,
-    private val onAppLongPressed: (LaunchableApp) -> Unit,
+    private val onAppLongPressed: (LaunchableApp, Float, Float) -> Unit,
     private val onDismiss: () -> Unit,
 ) : FrameLayout(context) {
 
@@ -42,6 +42,8 @@ class AppDrawerView(
 
     private var pullDownStartX = 0f
     private var pullDownStartY = 0f
+    private var lastTouchRawX = 0f
+    private var lastTouchRawY = 0f
     private var trackingPullDown = false
     private var _isOpen = false
 
@@ -68,10 +70,14 @@ class AppDrawerView(
             }
             setOnItemLongClickListener { _, _, position, _ ->
                 val app = items.getOrNull(position) ?: return@setOnItemLongClickListener false
-                onAppLongPressed(app)
+                onAppLongPressed(app, lastTouchRawX, lastTouchRawY)
                 true
             }
             setOnTouchListener { v, event ->
+                if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE) {
+                    lastTouchRawX = event.rawX
+                    lastTouchRawY = event.rawY
+                }
                 handlePullDownToClose(v as ListView, event)
                 false
             }
