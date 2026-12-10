@@ -63,11 +63,15 @@ static void pin_to_perf_cores() {
         std::fclose(f);
     }
     if (min_freq <= 0 || max_freq <= min_freq) return;
+    cpu_set_t current;
+    CPU_ZERO(&current);
+    const bool has_current = (sched_getaffinity(0, sizeof(current), &current) == 0);
     cpu_set_t mask;
     CPU_ZERO(&mask);
     int perf_count = 0;
     for (long i = 0; i < ncpu; ++i) {
-        if (max_freqs[static_cast<size_t>(i)] > min_freq) {
+        if (max_freqs[static_cast<size_t>(i)] > min_freq &&
+            (!has_current || CPU_ISSET(static_cast<int>(i), &current))) {
             CPU_SET(static_cast<int>(i), &mask);
             ++perf_count;
         }

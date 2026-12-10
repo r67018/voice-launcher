@@ -856,10 +856,10 @@ class MainActivity : ComponentActivity() {
                 val remembered = appMatcher.resolveRemembered(normKey, allCandidates)
                 if (remembered != null) {
                     Log.d(TAG, "Suffix guard resolved by remembered choice '$spoken' -> ${remembered.label}")
+                    launchApp(remembered.packageName)
                     hideCandidatePicker()
                     updateStatus("Opening ${remembered.label}")
                     stopListening()
-                    launchApp(remembered.packageName)
                     return
                 }
                 Log.d(TAG, "Suffix guard on Trie '$spoken' -> ${target.label} vs ${superApps.map { it.label }}")
@@ -867,10 +867,10 @@ class MainActivity : ComponentActivity() {
                 showCandidatePicker(spoken, normKey, allCandidates.take(MAX_PICKER_CANDIDATES))
                 return
             }
+            launchApp(target.packageName)
             hideCandidatePicker()
             updateStatus("Opening ${target.label}")
             stopListening()
-            launchApp(target.packageName)
         } else if (outcome.candidates.size >= 2) {
             stopListening()
             showCandidatePicker(spoken, outcome.matchedKey, outcome.candidates.take(MAX_PICKER_CANDIDATES))

@@ -49,18 +49,42 @@ object AppAliasGenerator {
                 aliases.add(versionStripped)
             }
 
+            // Strip subtitle after " - " or " – " (e.g. "Mosaic & Blur - Photo Editor" -> "Mosaic & Blur")
+            val dashIdx = label.indexOf(" - ").takeIf { it >= 0 } ?: label.indexOf(" – ")
+            if (dashIdx >= 2) {
+                val mainPart = label.substring(0, dashIdx).trim()
+                if (mainPart.length >= 2 && mainPart != label && claimed.add(mainPart.lowercase(Locale.ROOT))) {
+                    aliases.add(mainPart)
+                }
+            }
+
+            // Strip internal separator punctuation on single-word names (e.g. "Twin:te" -> "Twinte")
+            if (!label.contains(' ')) {
+                val noSep = label.replace(Regex("[:：・/]"), "").trim()
+                if (noSep.length >= 3 && noSep != label && claimed.add(noSep.lowercase(Locale.ROOT))) {
+                    aliases.add(noSep)
+                }
+            }
+
             result[pkg] = aliases
         }
 
-        // Attach shared leading brand word (e.g. "Amazon", "Proton", "Nintendo") to all apps
-        // in that group so saying the brand triggers the disambiguation picker & remembers the pick.
+        // Attach leading brand/short word for multi-word apps:
+        // - Shared leading word (members >= 2, e.g. "Amazon", "Proton"): triggers disambiguation picker & remembers pick.
+        // - Unique leading word (members == 1, e.g. "Arc Search" -> "Arc", "Keep Notes" -> "Keep"): direct short alias.
         for ((key, members) in firstWordApps) {
-            if (members.size >= 2 && key !in exactLabels) {
-                val displayWord = members.first().second
+            if (key in exactLabels) continue
+            val displayWord = members.first().second
+            if (!displayWord.any { it.isLetter() }) continue
+            if (members.size >= 2) {
                 for ((pkg, _) in members) {
                     val list = result.getOrPut(pkg) { mutableListOf() }
                     if (displayWord !in list) list.add(displayWord)
                 }
+            } else if (members.size == 1 && claimed.add(key)) {
+                val (pkg, _) = members.first()
+                val list = result.getOrPut(pkg) { mutableListOf() }
+                if (displayWord !in list) list.add(displayWord)
             }
         }
 

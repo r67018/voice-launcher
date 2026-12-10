@@ -18,6 +18,9 @@ set(TRANSCRIBE_CUDA OFF CACHE BOOL "" FORCE)
 set(TRANSCRIBE_HIP OFF CACHE BOOL "" FORCE)
 set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
 set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+if (ANDROID_ABI STREQUAL "arm64-v8a")
+    set(GGML_CPU_ARM_ARCH "armv8.6-a+fp16+dotprod+i8mm" CACHE STRING "" FORCE)
+endif()
 
 add_subdirectory(
     "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/transcribe.cpp"

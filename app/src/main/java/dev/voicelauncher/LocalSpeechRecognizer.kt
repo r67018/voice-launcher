@@ -43,7 +43,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
     @Volatile
     var language: String? = null
 
-    fun prefetchIfCold(minIdleMs: Long = 15_000L) {
+    fun prefetchIfCold(minIdleMs: Long = 5_000L) {
         val activeEngine = engine ?: return
         val now = System.currentTimeMillis()
         if (now - lastModelTouchMs < minIdleMs) return
@@ -71,7 +71,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
             sileroVadModelConfig = SileroVadModelConfig(
                 model = vadModel.absolutePath,
                 threshold = 0.20f,
-                minSilenceDuration = 0.20f,
+                minSilenceDuration = 0.16f,
                 minSpeechDuration = 0.05f,
                 windowSize = WINDOW_SIZE,
                 maxSpeechDuration = 3.5f,

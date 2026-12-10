@@ -84,6 +84,7 @@ int main(int argc, char ** argv) {
     std::string lang       = "";
     int         pad        = 2400;
     int         threads    = 8;
+    int         limit      = 0;
     bool        use_trie   = true;
     bool        verbose    = false;
 
@@ -95,6 +96,7 @@ int main(int argc, char ** argv) {
         else if (a == "--lang" && i + 1 < argc) lang = argv[++i];
         else if (a == "--pad" && i + 1 < argc) pad = std::stoi(argv[++i]);
         else if (a == "--threads" && i + 1 < argc) threads = std::stoi(argv[++i]);
+        else if (a == "--limit" && i + 1 < argc) limit = std::stoi(argv[++i]);
         else if (a == "--no-trie") use_trie = false;
         else if (a == "--verbose") verbose = true;
     }
@@ -172,6 +174,9 @@ int main(int argc, char ** argv) {
             size_t t2 = line.find('\t', t1 + 1);
             if (t1 == std::string::npos || t2 == std::string::npos) continue;
             items.push_back({ line.substr(0, t1), line.substr(t1 + 1, t2 - t1 - 1), line.substr(t2 + 1) });
+        }
+        if (limit > 0 && static_cast<int>(items.size()) > limit) {
+            items.resize(static_cast<size_t>(limit));
         }
     }
 
