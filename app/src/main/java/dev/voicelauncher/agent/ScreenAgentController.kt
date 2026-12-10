@@ -2,6 +2,8 @@ package dev.voicelauncher.agent
 
 import android.content.Context
 import android.content.Intent
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.Log
 import dev.voicelauncher.AppMatcher
@@ -30,6 +32,48 @@ class ScreenAgentController(
         context.getSharedPreferences(PREFS_AGENT, Context.MODE_PRIVATE)
     }
 
+    private val engineLock = Any()
+    private var cachedEngine: LlamaEngine? = null
+    private var cachedModelPath: String? = null
+    private val idleHandler = Handler(Looper.getMainLooper())
+    private val idleUnloadRunnable = Runnable {
+        Thread { unloadCachedEngine() }.start()
+    }
+
+    fun unloadCachedEngine() {
+        idleHandler.removeCallbacks(idleUnloadRunnable)
+        synchronized(engineLock) {
+            cachedEngine?.close()
+            cachedEngine = null
+            cachedModelPath = null
+        }
+    }
+
+    private fun acquireEngine(modelFile: File, onLoading: () -> Unit): LlamaEngine {
+        idleHandler.removeCallbacks(idleUnloadRunnable)
+        synchronized(engineLock) {
+            val existing = cachedEngine
+            if (existing != null && cachedModelPath == modelFile.absolutePath) {
+                return existing
+            }
+            existing?.close()
+            cachedEngine = null
+            cachedModelPath = null
+        }
+        onLoading()
+        val loaded = LlamaEngine(modelFile, nCtx = 1024)
+        synchronized(engineLock) {
+            cachedEngine = loaded
+            cachedModelPath = modelFile.absolutePath
+        }
+        return loaded
+    }
+
+    private fun scheduleIdleUnload() {
+        idleHandler.removeCallbacks(idleUnloadRunnable)
+        idleHandler.postDelayed(idleUnloadRunnable, IDLE_UNLOAD_MS)
+    }
+
     fun listAgentModels(): List<File> {
         val dirs = listOfNotNull(
             File(context.filesDir, "models"),
@@ -52,6 +96,7 @@ class ScreenAgentController(
 
     fun setSelectedModelName(name: String) {
         prefs.edit().putString(KEY_MODEL_NAME, name).apply()
+        unloadCachedEngine()
     }
 
     fun findAgentModelFile(): File? {
@@ -95,10 +140,9 @@ class ScreenAgentController(
         }
 
         logLine("=== START goal='$goal' model=${modelFile.name} ===")
-        onStatus("モデル読込中…")
 
         val engine = try {
-            LlamaEngine(modelFile, nCtx = 1024)
+            acquireEngine(modelFile) { onStatus("モデル読込中…") }
         } catch (t: Throwable) {
             if (!isActive) throw CancellationException()
             logLine("Load failed: ${t.message}")
@@ -106,14 +150,34 @@ class ScreenAgentController(
         }
 
         val history = mutableListOf<String>()
+        var prevScreenSig: String? = null
         try {
             for (step in 1..MAX_STEPS) {
                 if (!isActive) throw CancellationException()
-                val snap = service.captureSnapshot(maxElements = 35)
+
+                // Wait briefly if the app is mid-transition (empty tree or Loading spinner)
+                var snap = service.captureSnapshot(maxElements = 35)
+                var waitTries = 0
+                while (waitTries < 3 && (snap == null || isLoadingSnapshot(snap))) {
+                    onStatus("画面読み込み待ち…")
+                    delay(650)
+                    if (!isActive) throw CancellationException()
+                    snap = service.captureSnapshot(maxElements = 35)
+                    waitTries++
+                }
                 if (snap == null) {
                     delay(400)
                     continue
                 }
+
+                val screenSig = "${snap.packageName}|${snap.elements.joinToString(",") { "${it.id}:${it.role}:${it.label}" }}"
+                if (prevScreenSig != null && prevScreenSig == screenSig && history.isNotEmpty()) {
+                    val lastIdx = history.lastIndex
+                    if (!history[lastIdx].contains("NO SCREEN CHANGE")) {
+                        history[lastIdx] = "${history[lastIdx]} [NO SCREEN CHANGE - try a different element or back]"
+                    }
+                }
+                prevScreenSig = screenSig
 
                 onStatus("考えています ($step/$MAX_STEPS)…")
                 val prompt = buildPrompt(modelFile.name, goal, snap, history.takeLast(5))
@@ -165,7 +229,7 @@ class ScreenAgentController(
                         val id = json.optInt("id", -1)
                         val el = snap.elements.firstOrNull { it.id == id }
                         if (el == null) {
-                            history.add("tap($id) -> not_found")
+                            history.add("tap($id) -> not_found (pick an ID from Current screen)")
                             continue
                         }
                         if (isDestructiveLabel(el.label)) {
@@ -186,13 +250,17 @@ class ScreenAgentController(
                         val text = json.optString("text", "")
                         val el = snap.elements.firstOrNull { it.id == id }
                         if (el == null) {
-                            history.add("type($id) -> not_found")
+                            history.add("type($id) -> not_found (pick an 'edit' ID from Current screen)")
+                            continue
+                        }
+                        if (!el.editable) {
+                            history.add("type($id '${el.label.take(20)}') -> REJECTED (not editable; use 'type' ONLY on role=edit, or tap Search first)")
                             continue
                         }
                         onStatus("入力中…")
                         val ok = service.typeIntoElement(el, text)
                         history.add("type($id, '$text') -> $ok")
-                        delay(600)
+                        delay(700)
                     }
                     "scroll" -> {
                         val dir = json.optString("dir", "down")
@@ -216,8 +284,14 @@ class ScreenAgentController(
             logLine("=== MAX STEPS REACHED ===")
             AgentResult(false, "ステップ上限($MAX_STEPS)に達しました", MAX_STEPS)
         } finally {
-            engine.close()
+            scheduleIdleUnload()
         }
+    }
+
+    private fun isLoadingSnapshot(snap: ScreenSnapshot): Boolean {
+        if (snap.elements.isEmpty()) return true
+        val first = snap.elements.first().label.lowercase(Locale.ROOT)
+        return first == "loading" || first == "読み込み中" || first == "読込中"
     }
 
     private fun openSettingsScreen(target: String): Boolean {
@@ -409,6 +483,7 @@ class ScreenAgentController(
         private const val PREFS_AGENT = "voice_launcher_agent"
         private const val KEY_MODEL_NAME = "selected_model"
         private const val MAX_STEPS = 12
+        private const val IDLE_UNLOAD_MS = 180_000L
 
         private val DESTRUCTIVE_KEYWORDS = listOf(
             "購入", "支払", "決済", "注文を確定", "削除", "アンインストール", "初期化", "工場出荷",
@@ -427,11 +502,11 @@ Available actions:
 - {"act":"stop","reason":"<short Japanese reason if impossible>"}
 
 Rules:
-1. To open an app, ALWAYS call {"act":"open_app","text":"<short app name>"} directly (use a name from Matching installed apps when shown). NEVER tap or scroll the home launcher / app drawer to find an app.
-2. For Android system settings (e.g. wireless debugging -> developer, Wi-Fi -> wifi, Bluetooth -> bluetooth), use open_settings directly first!
-3. If the target switch is already in the desired state ([ON] or [OFF]), immediately return {"act":"done","reason":"..."}.
-4. If the target item is not visible on a scrollable screen, use {"act":"scroll","dir":"down"}.
-5. If a confirmation dialog appears for the requested action (e.g. Allow/許可/OK), tap it, then return done on the next step if the goal is satisfied.
+1. To open an app, ALWAYS call {"act":"open_app","text":"<short app name>"} directly (use a name from Matching installed apps when shown). NEVER tap or scroll the home launcher / app drawer.
+2. For Android system settings (e.g. wireless debugging -> developer, Wi-Fi -> wifi, Bluetooth -> bluetooth), use open_settings directly first.
+3. Use "type" ONLY on elements whose role is "edit" (never on "btn" or "item"). If an "edit" box for the target chat/search is already visible (e.g. "Ask ..."), use "type" directly on that "edit" ID — do NOT tap the top header title! To search when no "edit" box is visible, tap the Search tab/button first.
+4. NEVER invent an ID not shown in Current screen. If you landed on the wrong screen (e.g. profile/settings with no input box) or see [NO SCREEN CHANGE], use {"act":"back"} or pick a different element.
+5. If the target switch is already in the desired state ([ON]/[OFF]) or the goal is achieved, immediately return {"act":"done","reason":"..."}.
 6. Output ONLY valid JSON."""
 
         // GBNF grammar guaranteeing strict single-object JSON action output.
