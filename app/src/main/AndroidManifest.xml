@@ -17,6 +17,9 @@
         android:label="Voice Launcher"
         android:theme="@style/Theme.VoiceLauncher">
 
+        <uses-native-library android:name="libvndksupport.so" android:required="false" />
+        <uses-native-library android:name="libOpenCL.so" android:required="false" />
+
         <activity
             android:name=".MainActivity"
             android:clearTaskOnLaunch="true"

@@ -12,7 +12,7 @@ class LlamaEngine(
     modelFile: File,
     nCtx: Int = 2048,
     nThreads: Int = detectThreads(),
-) : Closeable {
+) : AgentLlmEngine {
 
     private var handle: Long = 0L
 
@@ -23,6 +23,14 @@ class LlamaEngine(
         check(handle != 0L) { "Failed to load LLM model: ${modelFile.name}" }
         Log.i(TAG, "Loaded ${modelFile.name} in ${System.currentTimeMillis() - t0}ms (ctx=$nCtx, threads=$nThreads)")
     }
+
+    override fun complete(
+        systemPrompt: String,
+        userPrompt: String,
+        rawFormattedPrompt: String,
+        grammar: String?,
+        maxTokens: Int,
+    ): String = complete(rawFormattedPrompt, grammar, maxTokens)
 
     fun complete(prompt: String, grammar: String? = null, maxTokens: Int = 96): String {
         val h = handle
@@ -55,6 +63,7 @@ class LlamaEngine(
 
         fun cancelActive() {
             nativeCancel()
+            LiteRtLmEngine.cancelActive()
         }
 
         @JvmStatic

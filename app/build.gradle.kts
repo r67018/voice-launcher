@@ -72,4 +72,6 @@ dependencies {
 
     implementation("com.github.k2-fsa.sherpa-onnx:sherpa-onnx:v1.13.5")
     implementation("com.atilika.kuromoji:kuromoji-ipadic:0.9.0")
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.18.1")
+    implementation("com.google.ai.edge.litert:litert-npu-runtime-google-tensor:2.3.0")
 }

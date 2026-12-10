@@ -33,7 +33,7 @@ class ScreenAgentController(
     }
 
     private val engineLock = Any()
-    private var cachedEngine: LlamaEngine? = null
+    private var cachedEngine: AgentLlmEngine? = null
     private var cachedModelPath: String? = null
     private val idleHandler = Handler(Looper.getMainLooper())
     private val idleUnloadRunnable = Runnable {
@@ -49,7 +49,7 @@ class ScreenAgentController(
         }
     }
 
-    private fun acquireEngine(modelFile: File, onLoading: () -> Unit): LlamaEngine {
+    private fun acquireEngine(modelFile: File, onLoading: () -> Unit): AgentLlmEngine {
         idleHandler.removeCallbacks(idleUnloadRunnable)
         synchronized(engineLock) {
             val existing = cachedEngine
@@ -61,7 +61,11 @@ class ScreenAgentController(
             cachedModelPath = null
         }
         onLoading()
-        val loaded = LlamaEngine(modelFile, nCtx = 1536)
+        val loaded: AgentLlmEngine = if (modelFile.name.endsWith(".litertlm", ignoreCase = true)) {
+            LiteRtLmEngine(context, modelFile, maxNumTokens = 2048)
+        } else {
+            LlamaEngine(modelFile, nCtx = 1536)
+        }
         synchronized(engineLock) {
             cachedEngine = loaded
             cachedModelPath = modelFile.absolutePath
@@ -83,9 +87,11 @@ class ScreenAgentController(
         for (dir in dirs) {
             val files = dir.listFiles() ?: continue
             for (f in files) {
-                if (!f.isFile || !f.name.endsWith(".gguf", ignoreCase = true)) continue
+                if (!f.isFile) continue
                 val low = f.name.lowercase(Locale.ROOT)
-                if (low.contains("cohere") || low.contains("sensevoice") || low.contains("whisper")) continue
+                val isSupported = low.endsWith(".gguf") || low.endsWith(".litertlm")
+                if (!isSupported) continue
+                if (low.contains("cohere") || low.contains("sensevoice") || low.contains("whisper") || low.contains("embedding")) continue
                 seen.putIfAbsent(f.name, f)
             }
         }
@@ -112,13 +118,18 @@ class ScreenAgentController(
     fun formatModelDisplayName(file: File?): String {
         if (file == null) return "No LLM"
         val low = file.name.lowercase(Locale.ROOT)
+        val suffix = when {
+            low.endsWith(".litertlm") && (low.contains("tensor") || low.contains("npu")) -> " (NPU)"
+            low.endsWith(".litertlm") -> " (LiteRT)"
+            else -> ""
+        }
         return when {
-            low.contains("gemma-4-e2b") || low.contains("gemma4-e2b") -> "Gemma 4 E2B"
-            low.contains("gemma-4-e4b") || low.contains("gemma4-e4b") -> "Gemma 4 E4B"
-            low.contains("gemma-4") || low.contains("gemma4") -> "Gemma 4"
-            low.contains("qwen2.5-3b") -> "Qwen2.5 3B"
-            low.contains("qwen2.5-1.5b") -> "Qwen2.5 1.5B"
-            low.contains("qwen3") -> "Qwen3"
+            low.contains("gemma-4-e2b") || low.contains("gemma4-e2b") -> "Gemma 4 E2B$suffix"
+            low.contains("gemma-4-e4b") || low.contains("gemma4-e4b") -> "Gemma 4 E4B$suffix"
+            low.contains("gemma-4") || low.contains("gemma4") -> "Gemma 4$suffix"
+            low.contains("qwen2.5-3b") -> "Qwen2.5 3B$suffix"
+            low.contains("qwen2.5-1.5b") -> "Qwen2.5 1.5B$suffix"
+            low.contains("qwen3") -> "Qwen3$suffix"
             else -> file.nameWithoutExtension.take(16)
         }
     }
@@ -204,15 +215,22 @@ class ScreenAgentController(
                 prevScreenSig = screenSig
 
                 onStatus("考えています ($step/$MAX_STEPS)…")
-                val prompt = buildPrompt(modelFile.name, goal, snap, history.takeLast(5))
-                val raw = engine.complete(prompt, grammar = ACTION_GRAMMAR, maxTokens = 96).trim()
+                val userBody = buildUserBody(goal, snap, history.takeLast(5))
+                val prompt = formatChatPrompt(modelFile.name, userBody)
+                val raw = engine.complete(
+                    systemPrompt = SYSTEM_PROMPT,
+                    userPrompt = userBody,
+                    rawFormattedPrompt = prompt,
+                    grammar = ACTION_GRAMMAR,
+                    maxTokens = 96,
+                ).trim()
                 if (!isActive) throw CancellationException()
                 val elSummary = snap.elements.take(18).joinToString(", ") { "${it.id}:${it.role}:${it.label.take(16)}" }
                 logLine("step=$step app=${snap.packageName} raw=$raw els=[$elSummary]")
 
-                val json = runCatching { JSONObject(raw) }.getOrNull()
+                val json = extractJsonObject(raw)
                 if (json == null) {
-                    history.add("step$step: invalid_json")
+                    history.add("step$step: invalid_json (output ONLY one raw JSON object)")
                     continue
                 }
 
@@ -475,8 +493,40 @@ class ScreenAgentController(
         return picked.values.toList()
     }
 
-    private fun buildPrompt(
-        modelName: String,
+    private fun extractJsonObject(raw: String): JSONObject? {
+        runCatching { JSONObject(raw) }.getOrNull()?.let { return it }
+        val start = raw.indexOf('{')
+        if (start < 0) return null
+        var depth = 0
+        var inStr = false
+        var esc = false
+        for (i in start until raw.length) {
+            val ch = raw[i]
+            if (inStr) {
+                if (esc) {
+                    esc = false
+                } else if (ch == '\\') {
+                    esc = true
+                } else if (ch == '"') {
+                    inStr = false
+                }
+            } else {
+                when (ch) {
+                    '"' -> inStr = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) {
+                            return runCatching { JSONObject(raw.substring(start, i + 1)) }.getOrNull()
+                        }
+                    }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun buildUserBody(
         goal: String,
         snap: ScreenSnapshot,
         recentHistory: List<String>,
@@ -502,12 +552,18 @@ class ScreenAgentController(
         } else {
             snap.toCompactPrompt()
         }
-        val userBody = buildString {
+        return buildString {
             append("Goal: ").append(goal).append("\n")
             append("Recent actions:\n").append(histText).append("\n")
             append("Current screen:\n").append(screenSection)
             append("Output one JSON action.")
         }
+    }
+
+    private fun formatChatPrompt(
+        modelName: String,
+        userBody: String,
+    ): String {
         val low = modelName.lowercase(Locale.ROOT)
         return when {
             low.contains("gemma-4") || low.contains("gemma4") -> buildString {
