@@ -3,6 +3,7 @@ package dev.voicelauncher
 import android.content.Context
 import android.util.Log
 import java.io.File
+import java.text.Normalizer
 import java.util.Locale
 
 /**
@@ -25,7 +26,24 @@ class PhoneticKanaGenerator(context: Context) {
         var dirty = false
         var espeakReady: Boolean? = null
 
-        val expanded = apps.map { app ->
+        // Pass 1: generate (or load cached) Katakana candidates per app.
+        val generatedByPkg = HashMap<String, List<String>>(apps.size)
+        val hasNativeJpByPkg = HashMap<String, Boolean>(apps.size)
+        // Map de-voiced Katakana -> list of (packageName, surfaceKatakana) across all apps
+        // so we can detect voicing minimal-pair collisions (e.g., クロック vs グロック).
+        val devoicedOwners = HashMap<String, MutableList<Pair<String, String>>>()
+
+        for (app in apps) {
+            val hasNativeJp = hasKanjiOrHiragana(app.label) || app.aliases.any { hasKanjiOrHiragana(it) }
+            hasNativeJpByPkg[app.packageName] = hasNativeJp
+
+            for (term in listOf(app.label) + app.aliases) {
+                if (isKatakanaWord(term)) {
+                    devoicedOwners.getOrPut(devoiceKatakana(term)) { mutableListOf() }
+                        .add(app.packageName to term)
+                }
+            }
+
             val key = "${app.packageName}:${app.label}:${app.aliases.size}"
             val generated = cache[key] ?: run {
                 if (espeakReady == null) {
@@ -36,13 +54,45 @@ class PhoneticKanaGenerator(context: Context) {
                 dirty = true
                 kanas
             }
+            generatedByPkg[app.packageName] = generated
+            for (k in generated) {
+                if (isKatakanaWord(k)) {
+                    devoicedOwners.getOrPut(devoiceKatakana(k)) { mutableListOf() }
+                        .add(app.packageName to k)
+                }
+            }
+        }
+
+        if (dirty) {
+            saveCache()
+        }
+
+        // Pass 2: attach generated aliases, dropping redundant auto-Katakana when an app
+        // already has a native Japanese (Kanji/Hiragana) name AND the auto-Katakana forms a
+        // voicing minimal pair (dakuten/handakuten difference) with another app that lacks one.
+        val expanded = apps.map { app ->
+            val generated = generatedByPkg[app.packageName].orEmpty()
             if (generated.isEmpty()) return@map app
+            val hasNativeJp = hasNativeJpByPkg[app.packageName] == true
             val existingNorm = (setOf(app.normalizedLabel) + app.normalizedAliases)
             val newAliases = app.aliases.toMutableList()
             val newNorms = app.normalizedAliases.toMutableSet()
             for (k in generated) {
                 val nk = AppCatalog.normalize(k)
-                if (nk.length >= 2 && nk !in existingNorm && nk !in exactNormLabels && newNorms.add(nk)) {
+                if (nk.length < 2 || nk in existingNorm || nk in exactNormLabels) continue
+                if (hasNativeJp && isKatakanaWord(k)) {
+                    val dv = devoiceKatakana(k)
+                    val collides = devoicedOwners[dv]?.any { (otherPkg, otherTerm) ->
+                        otherPkg != app.packageName &&
+                            otherTerm != k &&
+                            hasNativeJpByPkg[otherPkg] != true
+                    } == true
+                    if (collides) {
+                        Log.d(TAG, "Dropped voicing-colliding auto-kana '$k' for '${app.label}' (has native JP name)")
+                        continue
+                    }
+                }
+                if (newNorms.add(nk)) {
                     newAliases.add(k)
                 }
             }
@@ -50,9 +100,6 @@ class PhoneticKanaGenerator(context: Context) {
             else app.copy(aliases = newAliases, normalizedAliases = newNorms)
         }
 
-        if (dirty) {
-            saveCache()
-        }
         return expanded
     }
 
@@ -402,6 +449,28 @@ class PhoneticKanaGenerator(context: Context) {
                 }
             }
             return out.toString().replace(Regex("ー{2,}"), "ー")
+        }
+
+        private fun hasKanjiOrHiragana(s: String): Boolean =
+            s.any { it in '\u4E00'..'\u9FFF' || it in '\u3040'..'\u309F' }
+
+        private fun isKatakanaWord(s: String): Boolean {
+            var count = 0
+            for (ch in s) {
+                if (ch == ' ' || ch == '　' || ch == '・' || ch == 'ー') continue
+                if (ch !in '\u30A0'..'\u30FF') return false
+                count++
+            }
+            return count >= 2
+        }
+
+        private fun devoiceKatakana(s: String): String {
+            val nfd = Normalizer.normalize(s, Normalizer.Form.NFD)
+            val sb = StringBuilder(nfd.length)
+            for (ch in nfd) {
+                if (ch != '\u3099' && ch != '\u309A') sb.append(ch)
+            }
+            return sb.toString()
         }
 
         private val MIXED_PREFIX_REGEX = Regex("^([A-Za-z]{1,4})\\s*([\\u3040-\\u30FF\\u4E00-\\u9FFF].*)$")
