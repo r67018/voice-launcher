@@ -7,6 +7,7 @@ import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -196,10 +197,25 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
         }
     }
 
-    fun captureSnapshot(maxElements: Int = 55): ScreenSnapshot? {
+    fun captureSnapshot(maxElements: Int = 40): ScreenSnapshot? {
         val root = rootInActiveWindow ?: return null
         val pkg = root.packageName?.toString() ?: "unknown"
-        val elements = mutableListOf<ScreenElement>()
+        val dm = resources.displayMetrics
+        val topBarY = (dm.heightPixels * 0.14f).toInt()
+        val bottomBarY = (dm.heightPixels * 0.86f).toInt()
+
+        data class RawElement(
+            val priority: Int,
+            val role: String,
+            val label: String,
+            val bounds: Rect,
+            val clickable: Boolean,
+            val editable: Boolean,
+            val checkable: Boolean,
+            val checked: Boolean,
+        )
+
+        val raw = mutableListOf<RawElement>()
         var scrollable = false
         val seenBounds = HashSet<String>()
 
@@ -226,8 +242,24 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
             return null
         }
 
+        fun isEditableNode(node: AccessibilityNodeInfo): Boolean {
+            if (node.isEditable) return true
+            val c = node.className?.toString() ?: return false
+            return c.contains("EditText", ignoreCase = true)
+        }
+
+        fun hasEditableChild(node: AccessibilityNodeInfo, depth: Int = 0): Boolean {
+            if (depth > 3) return false
+            if (isEditableNode(node)) return true
+            for (i in 0 until node.childCount) {
+                val c = node.getChild(i) ?: continue
+                if (hasEditableChild(c, depth + 1)) return true
+            }
+            return false
+        }
+
         fun walk(node: AccessibilityNodeInfo) {
-            if (elements.size >= maxElements) return
+            if (raw.size >= 220) return
             if (!node.isVisibleToUser) return
             if (node.isScrollable) scrollable = true
 
@@ -236,9 +268,10 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
             if (rect.width() <= 0 || rect.height() <= 0) return
 
             val cls = node.className?.toString()?.substringAfterLast('.') ?: ""
-            val isEdit = node.isEditable || cls.contains("EditText", ignoreCase = true)
+            val isEdit = isEditableNode(node) || (node.isClickable && hasEditableChild(node))
             val isClick = node.isClickable
             val isCheck = node.isCheckable
+            val inNavBar = rect.bottom >= bottomBarY || rect.top <= topBarY
 
             // Merge clickable row containers (like Settings list items with title + Switch)
             // into a single clean element so small LLMs see the label and ON/OFF state together.
@@ -256,9 +289,13 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
                             cls.contains("Button", ignoreCase = true) -> "btn"
                             else -> "item"
                         }
-                        elements.add(
-                            ScreenElement(
-                                id = elements.size + 1,
+                        val priority = when {
+                            isEdit || checkNode != null || role == "btn" || inNavBar -> 0
+                            else -> 1
+                        }
+                        raw.add(
+                            RawElement(
+                                priority = priority,
                                 role = role,
                                 label = label.ifEmpty { "(input)" },
                                 bounds = rect,
@@ -284,9 +321,9 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
                 if (!ownText.isNullOrEmpty() && node.childCount == 0) {
                     val key = "${rect.left},${rect.top},${rect.right},${rect.bottom}"
                     if (seenBounds.add(key)) {
-                        elements.add(
-                            ScreenElement(
-                                id = elements.size + 1,
+                        raw.add(
+                            RawElement(
+                                priority = 2,
                                 role = "text",
                                 label = ownText.take(80),
                                 bounds = rect,
@@ -307,6 +344,35 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
         }
 
         walk(root)
+
+        // Prioritize inputs, switches, buttons, and top/bottom navigation bars so dense feeds
+        // never push Search tabs or action buttons out of the snapshot.
+        val selected = mutableListOf<RawElement>()
+        val p0 = raw.filter { it.priority == 0 }
+        val p1 = raw.filter { it.priority == 1 }
+        val p2 = raw.filter { it.priority == 2 }.take(6)
+
+        selected.addAll(p0.take(maxElements))
+        if (selected.size < maxElements) {
+            selected.addAll(p1.take(maxElements - selected.size))
+        }
+        if (selected.size < maxElements) {
+            selected.addAll(p2.take(maxElements - selected.size))
+        }
+
+        val ordered = selected.sortedWith(compareBy<RawElement> { it.bounds.top / 48 }.thenBy { it.bounds.left })
+        val elements = ordered.mapIndexed { idx, r ->
+            ScreenElement(
+                id = idx + 1,
+                role = r.role,
+                label = r.label,
+                bounds = r.bounds,
+                clickable = r.clickable,
+                editable = r.editable,
+                checkable = r.checkable,
+                checked = r.checked,
+            )
+        }
         return ScreenSnapshot(
             packageName = pkg,
             scrollable = scrollable,
@@ -322,7 +388,18 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
 
     fun typeIntoElement(el: ScreenElement, text: String): Boolean {
         val root = rootInActiveWindow ?: return false
-        val target = findNodeAtBounds(root, el.bounds)
+        var target = findEditableNodeAtBounds(root, el.bounds)
+
+        // Many apps (e.g. Apple Music, YouTube) show a clickable search-bar container that only
+        // reveals/focuses the real EditText after tapping it.
+        if (target == null) {
+            dispatchTap(el.bounds.exactCenterX(), el.bounds.exactCenterY())
+            runCatching { Thread.sleep(450) }
+            val freshRoot = rootInActiveWindow ?: return false
+            target = findEditableNodeAtBounds(freshRoot, el.bounds)
+                ?: findFocusedOrFirstEditable(freshRoot)
+        }
+
         if (target != null) {
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
@@ -330,10 +407,15 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
             if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                runCatching { Thread.sleep(150) }
+                // Submit search / confirm input via IME Enter action (API 30+)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }
                 return true
             }
         }
-        return dispatchTap(el.bounds.exactCenterX(), el.bounds.exactCenterY())
+        return false
     }
 
     fun scrollScreen(down: Boolean): Boolean {
@@ -363,16 +445,42 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
         return dispatchGesture(gesture, null, null)
     }
 
-    private fun findNodeAtBounds(node: AccessibilityNodeInfo, target: Rect): AccessibilityNodeInfo? {
+    private fun isEditable(node: AccessibilityNodeInfo): Boolean {
+        if (node.isEditable) return true
+        val c = node.className?.toString() ?: return false
+        return c.contains("EditText", ignoreCase = true)
+    }
+
+    private fun findEditableNodeAtBounds(node: AccessibilityNodeInfo, target: Rect): AccessibilityNodeInfo? {
+        if (!node.isVisibleToUser) return null
         val r = Rect()
         node.getBoundsInScreen(r)
-        if (r == target && (node.isEditable || node.isClickable)) return node
+        if (isEditable(node) && (r == target || target.contains(r.centerX(), r.centerY()))) {
+            return node
+        }
         for (i in 0 until node.childCount) {
             val c = node.getChild(i) ?: continue
-            val found = findNodeAtBounds(c, target)
+            val found = findEditableNodeAtBounds(c, target)
             if (found != null) return found
         }
         return null
+    }
+
+    private fun findFocusedOrFirstEditable(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        if (focused != null && isEditable(focused)) return focused
+
+        fun dfs(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+            if (!node.isVisibleToUser) return null
+            if (isEditable(node)) return node
+            for (i in 0 until node.childCount) {
+                val c = node.getChild(i) ?: continue
+                val found = dfs(c)
+                if (found != null) return found
+            }
+            return null
+        }
+        return dfs(root)
     }
 
     companion object {
