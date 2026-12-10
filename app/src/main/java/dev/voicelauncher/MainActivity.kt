@@ -950,6 +950,10 @@ class MainActivity : ComponentActivity() {
             return (tooShort || tooLongGreyZone) to "d/min=${"%.0f".format(durPerMinUnit)}, d/max=${"%.0f".format(durPerMaxUnit)}"
         }
 
+        val matchCache = HashMap<String, MatchOutcome>(4)
+        fun cachedMatch(text: String): MatchOutcome =
+            matchCache.getOrPut(text) { appMatcher.match(text, installedApps) }
+
         // N-Best duration + usage-frequency reranking (0ms extra inference cost)
         var spoken = result.text
         var effectiveLogProb = result.avgLogProb
@@ -961,7 +965,7 @@ class MainActivity : ComponentActivity() {
             for ((candText, candLp) in result.nbest) {
                 if (candLp < topLp - 0.55f) continue
                 val (candDurFail, _) = checkDurGuard(candText, candLp)
-                val candApp = appMatcher.match(candText, installedApps).app
+                val candApp = cachedMatch(candText).app
                 val bonus = candApp?.let { appMatcher.usageBonus(it.packageName) } ?: 0f
                 val score = candLp + bonus + if (candDurFail) -1.5f else 0f
                 if (score > bestScore) {
@@ -980,12 +984,12 @@ class MainActivity : ComponentActivity() {
         // Compute app-level margin so multiple spellings of the SAME app (e.g. "Line" vs "ライン" vs "LINE")
         // count as unanimous agreement rather than collapsing beamMargin to ~0.05.
         val effectiveMargin = run {
-            val topPkg = appMatcher.match(spoken, installedApps).app?.packageName
+            val topPkg = cachedMatch(spoken).app?.packageName
             if (topPkg == null || result.nbest.size < 2) {
                 result.beamMargin
             } else {
                 val bestOtherLp = result.nbest
-                    .filter { (candText, _) -> appMatcher.match(candText, installedApps).app?.packageName != topPkg }
+                    .filter { (candText, _) -> cachedMatch(candText).app?.packageName != topPkg }
                     .maxOfOrNull { it.second }
                 if (bestOtherLp != null) {
                     maxOf(result.beamMargin, effectiveLogProb - bestOtherLp)
@@ -1145,9 +1149,7 @@ class MainActivity : ComponentActivity() {
             updateStatus("Listening...")
             return
         }
-        val outcome = withContext(Dispatchers.Default) {
-            appMatcher.match(spoken, installedApps)
-        }
+        val outcome = cachedMatch(spoken)
 
         val target = outcome.app
         if (target != null) {

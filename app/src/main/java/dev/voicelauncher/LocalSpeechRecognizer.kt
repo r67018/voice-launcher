@@ -378,11 +378,14 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                                 quietSamples >= 3L * WINDOW_SIZE
                             ) {
                                 val specOut = runCatching { activeSpecNow.getCompleted() }.getOrNull()
+                                val earlyUnanimous = specOut != null &&
+                                    specOut.tr.nbest.size >= 2 &&
+                                    specOut.tr.nbest.drop(1).all { isSameApp(specOut.tr.text, it.first) }
                                 if (
                                     specOut != null &&
                                     specOut.tr.text.isNotEmpty() &&
                                     specOut.tr.avgLogProb > -0.60f &&
-                                    specOut.tr.beamMargin >= 1.20f &&
+                                    (specOut.tr.beamMargin >= 1.20f || earlyUnanimous) &&
                                     canEarlyFire(specOut.tr.text)
                                 ) {
                                     lastModelTouchMs = System.currentTimeMillis()
@@ -404,11 +407,13 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                                 }
                             }
 
+                            val speechLenNow = lastVoiceSample - speechStartSample
+                            val minSpecQuiet = if (speechLenNow >= 2048L) 1L * WINDOW_SIZE else 2L * WINDOW_SIZE
                             if (
                                 specJob == null &&
                                 !recordOnly &&
-                                (lastVoiceSample - speechStartSample) >= 1536L &&
-                                quietSamples >= 2L * WINDOW_SIZE
+                                speechLenNow >= 1536L &&
+                                quietSamples >= minSpecQuiet
                             ) {
                                 val oldestAvail = maxOf(0L, totalWritten - HISTORY_SAMPLES)
                                 val segStart = maxOf(oldestAvail, speechStartSample)
@@ -576,7 +581,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         private const val TAG = "VoiceLauncher"
         private const val SAMPLE_RATE = 16000
         private const val WINDOW_SIZE = 512
-        private const val PAD_SAMPLES = 1200
+        private const val PAD_SAMPLES = 1000
         private const val PRE_ROLL_SAMPLES = 2400 // exact 150ms before segment.start
         private const val HISTORY_SAMPLES = 160000 // 10s circular PCM history
         private const val NOISE_GATE_RMS = 0.014f
