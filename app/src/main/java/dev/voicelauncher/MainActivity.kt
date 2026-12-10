@@ -62,6 +62,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var statusView: TextView
     private lateinit var voiceWaveView: VoiceWaveView
     private lateinit var micButtonView: View
+    private lateinit var modelSwitchView: TextView
     private lateinit var pinnedContainer: LinearLayout
     private lateinit var appDrawerView: AppDrawerView
     private lateinit var pickerContainer: LinearLayout
@@ -149,6 +150,25 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        modelSwitchView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.argb(190, 255, 255, 255))
+            setPadding(
+                (12 * density).toInt(),
+                (6 * density).toInt(),
+                (12 * density).toInt(),
+                (6 * density).toInt(),
+            )
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 16 * density
+                setColor(Color.argb(42, 255, 255, 255))
+            }
+            setOnClickListener {
+                cycleAgentModel()
+            }
+        }
+
         pinnedContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_VERTICAL
@@ -229,6 +249,17 @@ class MainActivity : ComponentActivity() {
                 ),
             )
             addView(
+                modelSwitchView,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END,
+                ).apply {
+                    topMargin = (52 * density).toInt()
+                    marginEnd = (18 * density).toInt()
+                },
+            )
+            addView(
                 appDrawerView,
                 FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
@@ -258,6 +289,7 @@ class MainActivity : ComponentActivity() {
         speechRecognizer.language = languageProfile.recognizerLanguage
         appMatcher = AppMatcher(this, languageProfile)
         screenAgentController = ScreenAgentController(this, appMatcher) { installedApps }
+        refreshModelSwitchLabel()
         monochromeIconRenderer = MonochromeIconRenderer(this)
         installedApps = AppCatalog.load(this, appMatcher.getLearnedAliases(), languageProfile.catalogLocales)
         appDrawerView.setApps(installedApps)
@@ -1448,6 +1480,36 @@ class MainActivity : ComponentActivity() {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(intent)
         appMatcher.recordLaunch(packageName)
+    }
+
+    private fun refreshModelSwitchLabel() {
+        val current = screenAgentController.findAgentModelFile()
+        modelSwitchView.text = screenAgentController.formatModelDisplayName(current)
+    }
+
+    private fun cycleAgentModel() {
+        val models = screenAgentController.listAgentModels()
+        if (models.isEmpty()) {
+            refreshModelSwitchLabel()
+            android.widget.Toast.makeText(this, "LLMモデル(.gguf)が見つかりません", android.widget.Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (models.size == 1) {
+            screenAgentController.setSelectedModelName(models[0].name)
+            refreshModelSwitchLabel()
+            android.widget.Toast.makeText(
+                this,
+                "現在のモデル: ${screenAgentController.formatModelDisplayName(models[0])}（他モデル転送中かも）",
+                android.widget.Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        val current = screenAgentController.findAgentModelFile()
+        val idx = models.indexOfFirst { it.name == current?.name }
+        val next = models[(idx + 1) % models.size]
+        screenAgentController.setSelectedModelName(next.name)
+        refreshModelSwitchLabel()
+        playSoftTickHaptic()
     }
 
     private fun startAgentListening() {

@@ -26,23 +26,56 @@ class ScreenAgentController(
     private val appMatcher: AppMatcher,
     private val appsProvider: () -> List<LaunchableApp>,
 ) {
-    fun findAgentModelFile(): File? {
+    private val prefs by lazy {
+        context.getSharedPreferences(PREFS_AGENT, Context.MODE_PRIVATE)
+    }
+
+    fun listAgentModels(): List<File> {
         val dirs = listOfNotNull(
             File(context.filesDir, "models"),
             context.getExternalFilesDir(null)?.let { File(it, "models") },
         )
+        val seen = LinkedHashMap<String, File>()
         for (dir in dirs) {
             val files = dir.listFiles() ?: continue
-            val match = files
-                .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) }
-                .filterNot {
-                    val low = it.name.lowercase(Locale.ROOT)
-                    low.contains("cohere") || low.contains("sensevoice") || low.contains("whisper")
-                }
-                .maxByOrNull { it.length() }
-            if (match != null) return match
+            for (f in files) {
+                if (!f.isFile || !f.name.endsWith(".gguf", ignoreCase = true)) continue
+                val low = f.name.lowercase(Locale.ROOT)
+                if (low.contains("cohere") || low.contains("sensevoice") || low.contains("whisper")) continue
+                seen.putIfAbsent(f.name, f)
+            }
         }
-        return null
+        return seen.values.sortedBy { it.name.lowercase(Locale.ROOT) }
+    }
+
+    fun getSelectedModelName(): String? = prefs.getString(KEY_MODEL_NAME, null)
+
+    fun setSelectedModelName(name: String) {
+        prefs.edit().putString(KEY_MODEL_NAME, name).apply()
+    }
+
+    fun findAgentModelFile(): File? {
+        val models = listAgentModels()
+        if (models.isEmpty()) return null
+        val saved = getSelectedModelName()
+        if (saved != null) {
+            models.firstOrNull { it.name == saved }?.let { return it }
+        }
+        return models.first()
+    }
+
+    fun formatModelDisplayName(file: File?): String {
+        if (file == null) return "No LLM"
+        val low = file.name.lowercase(Locale.ROOT)
+        return when {
+            low.contains("gemma-4-e2b") || low.contains("gemma4-e2b") -> "Gemma 4 E2B"
+            low.contains("gemma-4-e4b") || low.contains("gemma4-e4b") -> "Gemma 4 E4B"
+            low.contains("gemma-4") || low.contains("gemma4") -> "Gemma 4"
+            low.contains("qwen2.5-3b") -> "Qwen2.5 3B"
+            low.contains("qwen2.5-1.5b") -> "Qwen2.5 1.5B"
+            low.contains("qwen3") -> "Qwen3"
+            else -> file.nameWithoutExtension.take(16)
+        }
     }
 
     suspend fun runGoal(
@@ -82,7 +115,7 @@ class ScreenAgentController(
                 }
 
                 onStatus("考えています ($step/$MAX_STEPS)…")
-                val prompt = buildPrompt(goal, snap, history.takeLast(5))
+                val prompt = buildPrompt(modelFile.name, goal, snap, history.takeLast(5))
                 val raw = engine.complete(prompt, grammar = ACTION_GRAMMAR, maxTokens = 96).trim()
                 logLine("step=$step app=${snap.packageName} raw=$raw")
 
@@ -214,19 +247,40 @@ class ScreenAgentController(
     }
 
     private fun buildPrompt(
+        modelName: String,
         goal: String,
         snap: ScreenSnapshot,
         recentHistory: List<String>,
     ): String {
         val histText = if (recentHistory.isEmpty()) "(none)" else recentHistory.joinToString("\n")
-        return buildString {
-            append("<|im_start|>system\n")
-            append(SYSTEM_PROMPT)
-            append("<|im_end|>\n<|im_start|>user\n")
+        val userBody = buildString {
             append("Goal: ").append(goal).append("\n")
             append("Recent actions:\n").append(histText).append("\n")
             append("Current screen:\n").append(snap.toCompactPrompt())
-            append("Output one JSON action.<|im_end|>\n<|im_start|>assistant\n")
+            append("Output one JSON action.")
+        }
+        val low = modelName.lowercase(Locale.ROOT)
+        return when {
+            low.contains("gemma-4") || low.contains("gemma4") -> buildString {
+                append("<|turn>system\n")
+                append(SYSTEM_PROMPT)
+                append("<turn|>\n<|turn>user\n")
+                append(userBody)
+                append("<turn|>\n<|turn>model\n<|channel>thought\n<channel|>")
+            }
+            low.contains("gemma") -> buildString {
+                append("<start_of_turn>user\n")
+                append(SYSTEM_PROMPT).append("\n\n")
+                append(userBody)
+                append("<end_of_turn>\n<start_of_turn>model\n")
+            }
+            else -> buildString {
+                append("<|im_start|>system\n")
+                append(SYSTEM_PROMPT)
+                append("<|im_end|>\n<|im_start|>user\n")
+                append(userBody)
+                append("<|im_end|>\n<|im_start|>assistant\n")
+            }
         }
     }
 
@@ -237,6 +291,8 @@ class ScreenAgentController(
 
     companion object {
         private const val TAG = "ScreenAgent"
+        private const val PREFS_AGENT = "voice_launcher_agent"
+        private const val KEY_MODEL_NAME = "selected_model"
         private const val MAX_STEPS = 12
 
         private val DESTRUCTIVE_KEYWORDS = listOf(
