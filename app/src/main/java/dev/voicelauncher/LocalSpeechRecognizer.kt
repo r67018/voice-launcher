@@ -1,0 +1,341 @@
+package dev.voicelauncher
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.util.Log
+import com.k2fsa.sherpa.onnx.SileroVadModelConfig
+import com.k2fsa.sherpa.onnx.Vad
+import com.k2fsa.sherpa.onnx.VadModelConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
+import java.io.Closeable
+import java.io.DataOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+data class SpeechResult(
+    val text: String,
+    val avgLogProb: Float,
+    val samples: FloatArray? = null,
+    val speechDurMs: Double = 0.0,
+)
+
+class LocalSpeechRecognizer(context: Context) : Closeable {
+    private val modelsDir = File(context.filesDir, "models")
+    private val recordingsDir = File(context.filesDir, "recordings")
+    private val logFile = File(context.filesDir, "voice.log")
+    private var engine: TranscribeEngine? = null
+    private var vad: Vad? = null
+    private val vadLock = Any()
+
+    @Volatile
+    private var lastModelTouchMs: Long = 0L
+
+    @Volatile
+    var language: String? = null
+
+    fun prefetchIfCold(minIdleMs: Long = 15_000L) {
+        val activeEngine = engine ?: return
+        val now = System.currentTimeMillis()
+        if (now - lastModelTouchMs < minIdleMs) return
+        lastModelTouchMs = now
+        activeEngine.prefetch()
+    }
+
+    fun prepare() {
+        if (engine != null && vad != null) return
+
+        val vadModel = File(modelsDir, "silero_vad.onnx")
+        require(vadModel.exists()) { "Missing VAD model: ${vadModel.absolutePath}" }
+
+        val ggufModel = findAsrModel()
+            ?: error("Missing GGUF model in ${modelsDir.absolutePath}")
+
+        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        val created = TranscribeEngine(ggufModel.absolutePath, nThreads = threads)
+        // Tiny silent warmup so mmap weights are paged in before the first utterance.
+        created.transcribe(FloatArray(3200), language = null)
+        lastModelTouchMs = System.currentTimeMillis()
+        engine = created
+
+        val vadConfig = VadModelConfig(
+            sileroVadModelConfig = SileroVadModelConfig(
+                model = vadModel.absolutePath,
+                threshold = 0.20f,
+                minSilenceDuration = 0.20f,
+                minSpeechDuration = 0.05f,
+                windowSize = WINDOW_SIZE,
+                maxSpeechDuration = 3.5f,
+            ),
+            sampleRate = SAMPLE_RATE,
+            numThreads = 1,
+            provider = "cpu",
+        )
+        vad = Vad(assetManager = null, config = vadConfig)
+        Log.d(TAG, "ASR (${ggufModel.name}, threads=$threads) + Silero VAD initialized")
+    }
+
+    fun setCandidates(candidates: List<String>) {
+        val nodes = engine?.setCandidates(candidates) ?: -1
+        Log.d(TAG, "Constraint trie updated: ${candidates.size} apps -> $nodes nodes")
+    }
+
+    fun transcribeUnconstrained(paddedSamples: FloatArray): String {
+        val activeEngine = engine ?: return ""
+        val t0 = System.currentTimeMillis()
+        val lang = language
+        val text = activeEngine.transcribeUnconstrained(paddedSamples, language = lang)
+        val elapsed = System.currentTimeMillis() - t0
+        Log.d(TAG, "Cohere2Nano-Unconstrained (${elapsed}ms, lang=${lang ?: "auto"}): '$text'")
+        return text
+    }
+
+    private fun findAsrModel(): File? {
+        val files = modelsDir.listFiles() ?: return null
+        val ggufs = files
+            .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) }
+            .sortedBy { it.name }
+        return ggufs.firstOrNull { it.name.contains("cohere", ignoreCase = true) && it.name.contains("Q4_0", ignoreCase = true) }
+            ?: ggufs.firstOrNull { it.name.contains("cohere", ignoreCase = true) }
+            ?: ggufs.firstOrNull { it.name.contains("sensevoice", ignoreCase = true) }
+            ?: ggufs.firstOrNull()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun listen(
+        recordOnly: Boolean = false,
+        useVoiceCommunication: Boolean = false,
+        onAudioBands: (FloatArray) -> Unit = {},
+    ): Flow<SpeechResult> = flow {
+        val activeEngine = requireNotNull(engine) { "TranscribeEngine not prepared" }
+        val activeVad = requireNotNull(vad) { "VAD not prepared" }
+        synchronized(vadLock) {
+            activeVad.reset()
+        }
+        if (recordOnly && !recordingsDir.exists()) {
+            recordingsDir.mkdirs()
+        }
+
+        val minBuf = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        val bufferSize = maxOf(minBuf, WINDOW_SIZE * 4)
+        val audioRecord = AudioRecord(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            bufferSize,
+        )
+        val aec = if (AcousticEchoCanceler.isAvailable()) {
+            runCatching {
+                AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
+        Log.d(TAG, "AudioRecord source=VOICE_RECOGNITION (ducked=$useVoiceCommunication), AEC available=${AcousticEchoCanceler.isAvailable()}, enabled=${aec?.enabled == true}")
+
+        val shortBuffer = ShortArray(WINDOW_SIZE)
+        val floatBuffer = FloatArray(WINDOW_SIZE)
+        val bandMags = FloatArray(BAND_FREQS.size)
+        val bandLevels = FloatArray(BAND_FREQS.size)
+        val ringBuf = FloatArray(HISTORY_SAMPLES)
+        var totalWritten = 0L
+        var noiseFloor = 0.004f
+
+        audioRecord.startRecording()
+        try {
+            while (currentCoroutineContext().isActive) {
+                val read = audioRecord.read(shortBuffer, 0, WINDOW_SIZE)
+                if (read <= 0) continue
+
+                var sumSq = 0.0
+                for (i in 0 until read) {
+                    val v = shortBuffer[i] / 32768.0f
+                    floatBuffer[i] = v
+                    sumSq += (v * v).toDouble()
+                    ringBuf[((totalWritten + i) % HISTORY_SAMPLES).toInt()] = v
+                }
+                totalWritten += read
+
+                val rms = kotlin.math.sqrt(sumSq / read).toFloat()
+                // Track ambient noise floor gently so quiet rooms and noisy rooms both settle to crisp dots
+                noiseFloor = if (rms < noiseFloor) {
+                    noiseFloor * 0.90f + rms * 0.10f
+                } else if (rms < noiseFloor * 1.8f) {
+                    noiseFloor * 0.985f + rms * 0.015f
+                } else {
+                    noiseFloor
+                }.coerceIn(0.0015f, 0.015f)
+
+                val gate = maxOf(noiseFloor * 1.9f, 0.0035f)
+                if (rms <= gate) {
+                    bandLevels.fill(0f)
+                } else {
+                    val ratio = rms / gate
+                    val voiceEnergy = (kotlin.math.ln(ratio.toDouble()) / kotlin.math.ln(6.5)).toFloat().coerceIn(0.15f, 1f)
+                    var maxMag = 1e-6f
+                    for (b in BAND_COEFFS.indices) {
+                        val coeff = BAND_COEFFS[b]
+                        var s1 = 0f
+                        var s2 = 0f
+                        for (i in 0 until read) {
+                            val s0 = floatBuffer[i] + coeff * s1 - s2
+                            s2 = s1
+                            s1 = s0
+                        }
+                        val power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).coerceAtLeast(0f)
+                        val mag = kotlin.math.sqrt(power)
+                        bandMags[b] = mag
+                        if (mag > maxMag) maxMag = mag
+                    }
+                    for (b in bandMags.indices) {
+                        val rel = kotlin.math.sqrt((bandMags[b] / maxMag).coerceIn(0f, 1f))
+                        bandLevels[b] = (voiceEnergy * BAND_WEIGHTS[b] * (0.40f + 0.60f * rel)).coerceIn(0f, 1f)
+                    }
+                }
+                onAudioBands(bandLevels)
+
+                val samples = if (read == WINDOW_SIZE) floatBuffer else floatBuffer.copyOf(read)
+                val readySegments = mutableListOf<Pair<FloatArray, FloatArray>>()
+                synchronized(vadLock) {
+                    if (vad != null) {
+                        activeVad.acceptWaveform(samples)
+                        while (!activeVad.empty()) {
+                            val seg = activeVad.front()
+                            val segStart = seg.start.toLong()
+                            val oldestAvail = maxOf(0L, totalWritten - HISTORY_SAMPLES)
+                            val preStart = maxOf(oldestAvail, segStart - PRE_ROLL_SAMPLES)
+                            val preLen = (segStart - preStart).coerceIn(0L, PRE_ROLL_SAMPLES.toLong()).toInt()
+                            val preRoll = FloatArray(preLen)
+                            for (k in 0 until preLen) {
+                                preRoll[k] = ringBuf[((preStart + k) % HISTORY_SAMPLES).toInt()]
+                            }
+                            // Pull un-boosted original PCM from ringBuf when available so ASR gets clean audio
+                            val segLen = seg.samples.size
+                            val rawSeg = if (segStart >= oldestAvail && segStart + segLen <= totalWritten) {
+                                FloatArray(segLen) { k ->
+                                    ringBuf[((segStart + k) % HISTORY_SAMPLES).toInt()]
+                                }
+                            } else {
+                                seg.samples.copyOf()
+                            }
+                            readySegments.add(rawSeg to preRoll)
+                            activeVad.pop()
+                        }
+                    }
+                }
+
+                for ((segSamples, preRoll) in readySegments) {
+                    val segDurMs = segSamples.size * 1000.0 / SAMPLE_RATE
+                    if (recordOnly) {
+                        emit(SpeechResult("${segDurMs.toInt()}ms", 0f, segSamples, segDurMs))
+                        continue
+                    }
+                    val t0 = System.currentTimeMillis()
+                    val padded = FloatArray(PAD_SAMPLES + preRoll.size + segSamples.size + PAD_SAMPLES)
+                    preRoll.copyInto(padded, destinationOffset = PAD_SAMPLES)
+                    segSamples.copyInto(padded, destinationOffset = PAD_SAMPLES + preRoll.size)
+                    val gain = normalizeQuietSpeech(padded, PAD_SAMPLES + preRoll.size, segSamples.size)
+                    val lang = language
+                    val (text, avgLogProb) = activeEngine.transcribe(padded, language = lang)
+                    lastModelTouchMs = System.currentTimeMillis()
+                    val elapsed = lastModelTouchMs - t0
+                    val gainTag = if (gain > 1.05f) ", gain=${"%.1f".format(gain)}x" else ""
+                    val msg = "Cohere2Nano-FastTrie (${elapsed}ms, lang=${lang ?: "auto"}, logp=${"%.2f".format(avgLogProb)}$gainTag, ${segSamples.size}+pre${preRoll.size} samples): '$text'"
+                    Log.d(TAG, msg)
+                    runCatching { logFile.appendText("${System.currentTimeMillis()} $msg\n") }
+                    if (text.isNotEmpty()) {
+                        emit(SpeechResult(text, avgLogProb, padded, segDurMs))
+                    }
+                }
+            }
+        } finally {
+            runCatching { aec?.release() }
+            runCatching { audioRecord.stop() }
+            audioRecord.release()
+        }
+    }.flowOn(Dispatchers.Default)
+
+    private fun normalizeQuietSpeech(padded: FloatArray, speechOffset: Int, speechLen: Int): Float {
+        var peak = 0f
+        val end = minOf(padded.size, speechOffset + speechLen)
+        for (i in speechOffset until end) {
+            val a = kotlin.math.abs(padded[i])
+            if (a > peak) peak = a
+        }
+        // Only boost genuinely quiet speech (leave pure silence and normal/loud speech untouched).
+        if (peak < 0.008f || peak >= 0.45f) return 1.0f
+        val gain = (0.50f / peak).coerceAtMost(8.0f)
+        for (i in padded.indices) {
+            padded[i] = (padded[i] * gain).coerceIn(-0.99f, 0.99f)
+        }
+        return gain
+    }
+
+    fun saveWav16kMono(samples: FloatArray, outFile: File) {
+        val dataSize = samples.size * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray())
+            putInt(36 + dataSize)
+            put("WAVE".toByteArray())
+            put("fmt ".toByteArray())
+            putInt(16)
+            putShort(1)
+            putShort(1)
+            putInt(SAMPLE_RATE)
+            putInt(SAMPLE_RATE * 2)
+            putShort(2)
+            putShort(16)
+            put("data".toByteArray())
+            putInt(dataSize)
+        }.array()
+        DataOutputStream(outFile.outputStream().buffered()).use { out ->
+            out.write(header)
+            val pcmBuf = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+            for (s in samples) {
+                val clamped = (s * 32767.0f).toInt().coerceIn(-32768, 32767).toShort()
+                pcmBuf.putShort(clamped)
+            }
+            out.write(pcmBuf.array())
+        }
+    }
+
+    override fun close() {
+        synchronized(vadLock) {
+            vad?.release()
+            vad = null
+        }
+        engine?.close()
+        engine = null
+    }
+
+    companion object {
+        private const val TAG = "VoiceLauncher"
+        private const val SAMPLE_RATE = 16000
+        private const val WINDOW_SIZE = 512
+        private const val PAD_SAMPLES = 1200
+        private const val PRE_ROLL_SAMPLES = 2400 // exact 150ms before segment.start
+        private const val HISTORY_SAMPLES = 160000 // 10s circular PCM history
+        private const val NOISE_GATE_RMS = 0.014f
+        private val BAND_FREQS = floatArrayOf(260f, 520f, 950f, 1450f, 2100f, 1150f, 400f)
+        private val BAND_WEIGHTS = floatArrayOf(0.55f, 0.78f, 0.95f, 1.0f, 0.95f, 0.78f, 0.55f)
+        private val BAND_COEFFS = FloatArray(BAND_FREQS.size) { i ->
+            (2.0 * kotlin.math.cos(2.0 * kotlin.math.PI * BAND_FREQS[i] / SAMPLE_RATE)).toFloat()
+        }
+    }
+}
