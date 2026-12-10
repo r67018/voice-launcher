@@ -160,6 +160,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         recordOnly: Boolean = false,
         useVoiceCommunication: Boolean = false,
         onAudioBands: (FloatArray) -> Unit = {},
+        canEarlyFire: (String) -> Boolean = { false },
     ): Flow<SpeechResult> = flow {
         val activeEngine = requireNotNull(engine) { "TranscribeEngine not prepared" }
         val activeVad = requireNotNull(vad) { "VAD not prepared" }
@@ -297,6 +298,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 }
 
                 // Speculative early decode: overlap ASR inference with VAD end-of-speech silence window
+                // Supports multi-word re-triggering and confidence-gated early fire for non-colliding apps.
                 if (readySegments.isEmpty()) {
                     if (!speechActive && vadSpeechNow) {
                         speechActive = true
@@ -313,42 +315,90 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     }
 
                     if (speechActive) {
+                        // Re-arm speculative decode if an earlier 1st-word decode was invalidated and has finished
+                        val existingSpec = specJob
+                        if (existingSpec != null && specInvalidated && existingSpec.isCompleted) {
+                            specJob = null
+                            specInvalidated = false
+                        }
+
                         val voiceRmsThreshold = maxOf(noiseFloor * 1.45f, 0.0022f)
                         if (rms > voiceRmsThreshold) {
                             lastVoiceSample = totalWritten
                             if (specJob != null && totalWritten > specEndSample) {
                                 specInvalidated = true
                             }
-                        } else if (
-                            specJob == null &&
-                            !recordOnly &&
-                            (lastVoiceSample - speechStartSample) >= 1536L &&
-                            (totalWritten - lastVoiceSample) >= 2L * WINDOW_SIZE
-                        ) {
-                            val oldestAvail = maxOf(0L, totalWritten - HISTORY_SAMPLES)
-                            val segStart = maxOf(oldestAvail, speechStartSample)
-                            val segEnd = minOf(totalWritten, lastVoiceSample + 2L * WINDOW_SIZE)
-                            val segLen = (segEnd - segStart).toInt()
-                            if (segLen >= 1536) {
-                                val preStart = maxOf(oldestAvail, segStart - PRE_ROLL_SAMPLES)
-                                val preLen = (segStart - preStart).coerceIn(0L, PRE_ROLL_SAMPLES.toLong()).toInt()
-                                val padded = FloatArray(PAD_SAMPLES + preLen + segLen + PAD_SAMPLES)
-                                for (k in 0 until preLen) {
-                                    padded[PAD_SAMPLES + k] = ringBuf[((preStart + k) % HISTORY_SAMPLES).toInt()]
+                        } else {
+                            val activeSpecNow = specJob
+                            val quietSamples = totalWritten - lastVoiceSample
+
+                            // Confidence-gated early fire: if speculative decode already finished with high confidence
+                            // and the matched app is not a prefix of another app, launch without waiting for full VAD tail.
+                            if (
+                                activeSpecNow != null &&
+                                !specInvalidated &&
+                                activeSpecNow.isCompleted &&
+                                !recordOnly &&
+                                quietSamples >= 3L * WINDOW_SIZE
+                            ) {
+                                val specOut = runCatching { activeSpecNow.getCompleted() }.getOrNull()
+                                if (
+                                    specOut != null &&
+                                    specOut.tr.text.isNotEmpty() &&
+                                    specOut.tr.avgLogProb > -0.60f &&
+                                    specOut.tr.beamMargin >= 1.20f &&
+                                    canEarlyFire(specOut.tr.text)
+                                ) {
+                                    lastModelTouchMs = System.currentTimeMillis()
+                                    val quietMs = (quietSamples * 1000L) / SAMPLE_RATE
+                                    val tr = specOut.tr
+                                    val gainTag = if (specOut.gain > 1.05f) ", gain=${"%.1f".format(specOut.gain)}x" else ""
+                                    val msg = "Cohere2Nano-FastTrie [EARLY-FIRE] (quiet=${quietMs}ms, asr=${specOut.elapsedMs}ms, lang=${specOut.lang ?: "auto"}, logp=${"%.2f".format(tr.avgLogProb)}, mgn=${"%.2f".format(tr.beamMargin)}$gainTag, ${specOut.segSamplesCount}+pre${specOut.preRollCount} samples): '${tr.text}'"
+                                    Log.d(TAG, msg)
+                                    runCatching { logFile.appendText("${System.currentTimeMillis()} $msg\n") }
+                                    synchronized(vadLock) {
+                                        vad?.reset()
+                                    }
+                                    speechActive = false
+                                    specJob = null
+                                    specInvalidated = false
+                                    val segDurMs = specOut.segSamplesCount * 1000.0 / SAMPLE_RATE
+                                    emit(SpeechResult(tr.text, tr.avgLogProb, specOut.padded, segDurMs, tr.beamMargin, tr.nbest))
+                                    continue
                                 }
-                                for (k in 0 until segLen) {
-                                    padded[PAD_SAMPLES + preLen + k] = ringBuf[((segStart + k) % HISTORY_SAMPLES).toInt()]
-                                }
-                                val gain = normalizeQuietSpeech(padded, PAD_SAMPLES + preLen, segLen)
-                                val lang = language
-                                specEndSample = totalWritten
-                                specSegLen = segLen
-                                specInvalidated = false
-                                specJob = specScope.async {
-                                    val t0 = System.currentTimeMillis()
-                                    val tr = activeEngine.transcribe(padded, language = lang)
-                                    val elapsed = System.currentTimeMillis() - t0
-                                    SpeculativeDecodeResult(tr, padded, gain, elapsed, segLen, preLen, lang)
+                            }
+
+                            if (
+                                specJob == null &&
+                                !recordOnly &&
+                                (lastVoiceSample - speechStartSample) >= 1536L &&
+                                quietSamples >= 2L * WINDOW_SIZE
+                            ) {
+                                val oldestAvail = maxOf(0L, totalWritten - HISTORY_SAMPLES)
+                                val segStart = maxOf(oldestAvail, speechStartSample)
+                                val segEnd = minOf(totalWritten, lastVoiceSample + 2L * WINDOW_SIZE)
+                                val segLen = (segEnd - segStart).toInt()
+                                if (segLen >= 1536) {
+                                    val preStart = maxOf(oldestAvail, segStart - PRE_ROLL_SAMPLES)
+                                    val preLen = (segStart - preStart).coerceIn(0L, PRE_ROLL_SAMPLES.toLong()).toInt()
+                                    val padded = FloatArray(PAD_SAMPLES + preLen + segLen + PAD_SAMPLES)
+                                    for (k in 0 until preLen) {
+                                        padded[PAD_SAMPLES + k] = ringBuf[((preStart + k) % HISTORY_SAMPLES).toInt()]
+                                    }
+                                    for (k in 0 until segLen) {
+                                        padded[PAD_SAMPLES + preLen + k] = ringBuf[((segStart + k) % HISTORY_SAMPLES).toInt()]
+                                    }
+                                    val gain = normalizeQuietSpeech(padded, PAD_SAMPLES + preLen, segLen)
+                                    val lang = language
+                                    specEndSample = totalWritten
+                                    specSegLen = segLen
+                                    specInvalidated = false
+                                    specJob = specScope.async {
+                                        val t0 = System.currentTimeMillis()
+                                        val tr = activeEngine.transcribe(padded, language = lang)
+                                        val elapsed = System.currentTimeMillis() - t0
+                                        SpeculativeDecodeResult(tr, padded, gain, elapsed, segLen, preLen, lang)
+                                    }
                                 }
                             }
                         }

@@ -858,6 +858,46 @@ class MainActivity : ComponentActivity() {
         Log.d(TAG, "Abandoned transient audio ducking")
     }
 
+    private fun normalizeForPrefixCheck(s: String): String =
+        s.trim()
+            .trimEnd('.', '。', '!', '?', '！', '？')
+            .lowercase()
+            .replace(" ", "")
+            .replace("　", "")
+
+    private fun isSafeForEarlyFire(spokenText: String): Boolean {
+        val norm = normalizeForPrefixCheck(spokenText)
+        if (norm.length < 2) return false
+        val apps = installedApps
+        var matchedPkg: String? = null
+        for (app in apps) {
+            var hit = normalizeForPrefixCheck(app.label) == norm
+            if (!hit) {
+                for (alias in app.aliases) {
+                    if (normalizeForPrefixCheck(alias) == norm) {
+                        hit = true
+                        break
+                    }
+                }
+            }
+            if (hit) {
+                if (matchedPkg != null && matchedPkg != app.packageName) return false
+                matchedPkg = app.packageName
+            }
+        }
+        val pkg = matchedPkg ?: return false
+        for (app in apps) {
+            if (app.packageName == pkg) continue
+            val lbl = normalizeForPrefixCheck(app.label)
+            if (lbl.length > norm.length && lbl.startsWith(norm)) return false
+            for (alias in app.aliases) {
+                val a = normalizeForPrefixCheck(alias)
+                if (a.length > norm.length && a.startsWith(norm)) return false
+            }
+        }
+        return true
+    }
+
     private fun startListening(initialStatus: String = "") {
         stopListening()
         val speakerActive = isSpeakerPlayingMedia()
@@ -873,6 +913,7 @@ class MainActivity : ComponentActivity() {
                     recordOnly = false,
                     useVoiceCommunication = speakerActive,
                     onAudioBands = { bands -> voiceWaveView.updateLevels(bands) },
+                    canEarlyFire = ::isSafeForEarlyFire,
                 ).collect { spoken ->
                     handleUtterance(spoken)
                 }
