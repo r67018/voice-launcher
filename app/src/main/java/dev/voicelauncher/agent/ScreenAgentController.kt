@@ -508,10 +508,11 @@ Available actions:
 Rules:
 1. To open an app, ALWAYS call {"act":"open_app","text":"<short app name>"} directly (use a name from Matching installed apps when shown). NEVER tap or scroll the home launcher / app drawer.
 2. For Android system settings (e.g. wireless debugging -> developer, Wi-Fi -> wifi, Bluetooth -> bluetooth), use open_settings directly first.
-3. Use "type" ONLY on elements whose role is "edit" (never on "btn" or "item"). If an "edit" box for the target chat/search is already visible (e.g. "Ask ..."), use "type" directly on that "edit" ID — do NOT tap the top header title! Once your text is already in the "edit" box, do NOT "type" again — tap the Send/送信/Search button to submit it. To search when no "edit" box is visible, tap the Search tab/button first.
-4. NEVER invent an ID not shown in Current screen. If you landed on the wrong screen (e.g. profile/settings with no input box) or see [NO SCREEN CHANGE], use {"act":"back"} or pick a different element.
-5. If the target switch is already in the desired state ([ON]/[OFF]) or the goal is achieved, immediately return {"act":"done","reason":"..."}.
-6. Output ONLY valid JSON."""
+3. In a chat app, ALWAYS check the header / "Ask <name>" field first: if it is a DIFFERENT person or bot than requested in Goal, tap "Back" to return to the chat list and open the right one — do NOT message the wrong chat!
+4. Use "type" ONLY on elements whose role is "edit". If the right chat/search "edit" box is already open, use "type" directly (do NOT tap the top header title). Once text is in the "edit" box, tap Send/送信/Search instead of typing again.
+5. NEVER invent an ID not in Current screen. If you see [NO SCREEN CHANGE] or landed on a wrong screen, use {"act":"back"} or pick a different element.
+6. As soon as the goal is achieved (e.g. switch is already [ON]/[OFF], song is playing, or message is sent and visible in the chat), IMMEDIATELY return {"act":"done","reason":"..."} — do NOT tap chat message bubbles.
+7. Output ONLY valid JSON."""
 
         // GBNF grammar guaranteeing strict single-object JSON action output.
         private const val ACTION_GRAMMAR = """
