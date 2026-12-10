@@ -1509,7 +1509,7 @@ class MainActivity : ComponentActivity() {
         val next = models[(idx + 1) % models.size]
         screenAgentController.setSelectedModelName(next.name)
         refreshModelSwitchLabel()
-        playSoftTickHaptic()
+        modelSwitchView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
     }
 
     private fun startAgentListening() {
