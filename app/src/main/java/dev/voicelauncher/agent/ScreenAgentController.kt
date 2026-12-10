@@ -61,7 +61,7 @@ class ScreenAgentController(
             cachedModelPath = null
         }
         onLoading()
-        val loaded = LlamaEngine(modelFile, nCtx = 1024)
+        val loaded = LlamaEngine(modelFile, nCtx = 1536)
         synchronized(engineLock) {
             cachedEngine = loaded
             cachedModelPath = modelFile.absolutePath
@@ -141,6 +141,31 @@ class ScreenAgentController(
 
         logLine("=== START goal='$goal' model=${modelFile.name} ===")
 
+        val history = mutableListOf<String>()
+
+        // Fast-path: if starting on the home launcher and the goal clearly names an installed app,
+        // launch it immediately in ~0.1s so the app opens while the LLM loads/warms up.
+        val initialPkg = service.captureSnapshot(maxElements = 8)?.packageName
+        if (initialPkg == context.packageName) {
+            val directApp = resolveAppFromPhrase(goal, isExplicitAppName = false)
+            if (directApp != null) {
+                val launch = context.packageManager.getLaunchIntentForPackage(directApp.packageName)
+                if (launch != null) {
+                    onStatus("${directApp.label} を起動中…")
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    val ok = runCatching {
+                        context.startActivity(launch)
+                        true
+                    }.getOrDefault(false)
+                    if (ok) {
+                        logLine("fast_open_app='${directApp.label}' (${directApp.packageName})")
+                        history.add("open_app(${directApp.label}) -> opened '${directApp.label}'")
+                        delay(700)
+                    }
+                }
+            }
+        }
+
         val engine = try {
             acquireEngine(modelFile) { onStatus("モデル読込中…") }
         } catch (t: Throwable) {
@@ -149,20 +174,19 @@ class ScreenAgentController(
             return@withContext AgentResult(false, "モデル読込失敗: ${t.message}", 0)
         }
 
-        val history = mutableListOf<String>()
         var prevScreenSig: String? = null
         try {
             for (step in 1..MAX_STEPS) {
                 if (!isActive) throw CancellationException()
 
                 // Wait briefly if the app is mid-transition (empty tree or Loading spinner)
-                var snap = service.captureSnapshot(maxElements = 35)
+                var snap = service.captureSnapshot(maxElements = 24)
                 var waitTries = 0
                 while (waitTries < 6 && (snap == null || isLoadingSnapshot(snap))) {
                     onStatus("画面読み込み待ち…")
                     delay(650)
                     if (!isActive) throw CancellationException()
-                    snap = service.captureSnapshot(maxElements = 35)
+                    snap = service.captureSnapshot(maxElements = 24)
                     waitTries++
                 }
                 if (snap == null) {
@@ -526,26 +550,17 @@ class ScreenAgentController(
             "purchase", "checkout", "pay now", "place order", "uninstall", "factory reset", "erase all",
         )
 
-        private const val SYSTEM_PROMPT = """You are an Android UI automation agent. Pick ONE next action in JSON to achieve the user's Goal.
-Available actions:
-- {"act":"open_settings","target":"developer"|"wifi"|"bluetooth"|"display"|"sound"|"battery"|"apps"|"accessibility"|"main"}
-- {"act":"open_app","text":"<app name>"}
-- {"act":"tap","id":<element id>}
-- {"act":"type","id":<element id>,"text":"<text>"}
-- {"act":"scroll","dir":"down"|"up"}
-- {"act":"back"}
-- {"act":"done","reason":"<short Japanese summary>"}
-- {"act":"stop","reason":"<short Japanese reason if impossible>"}
-
+        private const val SYSTEM_PROMPT = """Android UI agent. Output ONE JSON action for Goal.
+Actions:
+{"act":"open_settings","target":"developer"|"wifi"|"bluetooth"|"display"|"sound"|"battery"|"apps"|"accessibility"|"main"}
+{"act":"open_app","text":"<app>"} | {"act":"tap","id":<id>} | {"act":"type","id":<id>,"text":"<text>"} | {"act":"scroll","dir":"down"|"up"} | {"act":"back"} | {"act":"done","reason":"<ja>"} | {"act":"stop","reason":"<ja>"}
 Rules:
-1. To open an app, ALWAYS call {"act":"open_app","text":"<short app name>"} directly (use a name from Matching installed apps when shown). NEVER tap or scroll the home launcher / app drawer.
-2. For Android system settings (e.g. wireless debugging -> developer, Wi-Fi -> wifi, Bluetooth -> bluetooth), use open_settings directly first.
-3. In a chat or messaging app, ALWAYS check the header / input placeholder first: if it is a DIFFERENT person, group, or bot than requested in Goal, tap "Back" to return to the list and open the right one — do NOT message the wrong chat!
-4. If the requested song, item, or contact is NOT clearly visible on screen and a "Search"/"検索" button or tab is visible, tap Search FIRST instead of scrolling or tapping loosely similar titles.
-5. Use "type" ONLY on elements whose role is "edit". If the right chat/search "edit" box is already open, use "type" directly (do NOT tap the top header title). Once text is in the "edit" box, tap Send/送信/Search instead of typing again.
-6. NEVER invent an ID not in Current screen. If you see [NO SCREEN CHANGE] or landed on a wrong screen, use {"act":"back"} or pick a different element.
-7. As soon as the goal is achieved (e.g. switch is already [ON]/[OFF], requested item is playing, or message is sent and visible), IMMEDIATELY return {"act":"done","reason":"..."} — do NOT tap chat message bubbles.
-8. Output ONLY valid JSON."""
+1. Open apps with open_app (never tap/scroll home launcher). Use open_settings for Android settings.
+2. In chat apps, verify header/placeholder matches target person/bot; if wrong chat, tap Back first.
+3. If target item/song is not visible and Search/検索 is shown, tap Search first instead of scrolling.
+4. Use type ONLY on role=edit. Once text is in edit, tap Send/送信/Search instead of typing again.
+5. Only use IDs in Current screen. On [NO SCREEN CHANGE] or wrong screen, use back or another element.
+6. Return done immediately once goal is achieved (never tap chat bubbles). Output ONLY JSON."""
 
         // GBNF grammar guaranteeing strict single-object JSON action output.
         private const val ACTION_GRAMMAR = """

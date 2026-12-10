@@ -313,7 +313,7 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
                 val texts = mutableListOf<String>()
                 collectText(node, texts)
                 val checkNode = if (isCheck) node else findCheckableChild(node)
-                val label = texts.joinToString(" / ").take(80).trim()
+                val label = texts.joinToString(" / ").take(36).trim()
                 if (label.isNotEmpty() || isEdit) {
                     val key = "${rect.left},${rect.top},${rect.right},${rect.bottom}"
                     if (seenBounds.add(key)) {

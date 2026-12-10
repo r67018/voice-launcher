@@ -82,8 +82,9 @@ Java_dev_voicelauncher_agent_LlamaEngine_nativeLoadModel(
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = nCtx > 0 ? static_cast<uint32_t>(nCtx) : 2048;
     cparams.n_batch = 512;
-    cparams.n_threads = nThreads > 0 ? nThreads : 4;
-    cparams.n_threads_batch = cparams.n_threads;
+    cparams.n_threads = nThreads > 0 ? std::min(nThreads, 4) : 4;
+    cparams.n_threads_batch = nThreads > 0 ? std::max(nThreads, 6) : 6;
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     cparams.abort_callback = decode_abort_cb;
     cparams.abort_callback_data = &h->active_epoch;
 
