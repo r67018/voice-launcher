@@ -149,7 +149,7 @@ class ScreenAgentController(
                         onStatus("$name を起動中…")
                         val ok = openAppByName(name)
                         history.add("open_app($name) -> $ok")
-                        delay(1000)
+                        delay(1400)
                     }
                     "tap" -> {
                         val id = json.optInt("id", -1)
@@ -236,14 +236,68 @@ class ScreenAgentController(
 
     private fun openAppByName(name: String): Boolean {
         if (name.isBlank()) return false
-        val apps = appsProvider()
-        val match = appMatcher.match(name, apps).app ?: return false
+        val match = resolveAppFromPhrase(name) ?: return false
         val launch = context.packageManager.getLaunchIntentForPackage(match.packageName) ?: return false
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return runCatching {
             context.startActivity(launch)
             true
         }.getOrDefault(false)
+    }
+
+    /**
+     * Resolves an installed app from either a short app name or a longer Japanese/English phrase
+     * (e.g. "松屋のモバイルオーダー" -> "松屋フーズ") by reusing AppMatcher + longest alias substring match.
+     */
+    private fun resolveAppFromPhrase(phrase: String): LaunchableApp? {
+        val apps = appsProvider()
+        if (apps.isEmpty()) return null
+
+        // 1. Direct AppMatcher (exact same phonetic/alias engine as 1-tap voice launch)
+        appMatcher.match(phrase, apps).app?.let { return it }
+
+        // 2. Longest normalized label/alias substring contained inside the phrase
+        val normPhrase = dev.voicelauncher.AppCatalog.normalize(phrase)
+        if (normPhrase.length >= 2) {
+            var bestApp: LaunchableApp? = null
+            var bestLen = 0
+            for (app in apps) {
+                val terms = listOf(app.normalizedLabel) + app.normalizedAliases
+                for (t in terms) {
+                    if (t.length >= 2 && normPhrase.contains(t) && t.length > bestLen) {
+                        bestLen = t.length
+                        bestApp = app
+                    }
+                }
+            }
+            if (bestApp != null) return bestApp
+        }
+
+        // 3. Split on common particles/spaces and try AppMatcher on each chunk
+        val chunks = phrase.split(Regex("[\\s　、。,.ののをでにへからで]+"))
+            .map { it.trim() }
+            .filter { it.length >= 2 }
+        for (chunk in chunks) {
+            appMatcher.match(chunk, apps).app?.let { return it }
+        }
+        return null
+    }
+
+    private fun findCandidateAppsForGoal(goal: String): List<LaunchableApp> {
+        val apps = appsProvider()
+        if (apps.isEmpty()) return emptyList()
+        val found = LinkedHashMap<String, LaunchableApp>()
+        resolveAppFromPhrase(goal)?.let { found[it.packageName] = it }
+
+        val normGoal = dev.voicelauncher.AppCatalog.normalize(goal)
+        for (app in apps) {
+            if (found.size >= 6) break
+            val terms = listOf(app.normalizedLabel) + app.normalizedAliases
+            if (terms.any { it.length >= 2 && normGoal.contains(it) }) {
+                found.putIfAbsent(app.packageName, app)
+            }
+        }
+        return found.values.toList()
     }
 
     private fun buildPrompt(
@@ -253,10 +307,22 @@ class ScreenAgentController(
         recentHistory: List<String>,
     ): String {
         val histText = if (recentHistory.isEmpty()) "(none)" else recentHistory.joinToString("\n")
+        val onHomeLauncher = snap.packageName == context.packageName
+        val screenSection = if (onHomeLauncher) {
+            val candidates = findCandidateAppsForGoal(goal)
+            val candText = if (candidates.isEmpty()) {
+                "(none matched directly; pass the short app name to open_app, or use open_settings)"
+            } else {
+                candidates.joinToString(", ") { it.label }
+            }
+            "app=home_launcher (DO NOT tap or scroll launcher UI; use open_app or open_settings directly!)\nMatching installed apps: $candText\n"
+        } else {
+            snap.toCompactPrompt()
+        }
         val userBody = buildString {
             append("Goal: ").append(goal).append("\n")
             append("Recent actions:\n").append(histText).append("\n")
-            append("Current screen:\n").append(snap.toCompactPrompt())
+            append("Current screen:\n").append(screenSection)
             append("Output one JSON action.")
         }
         val low = modelName.lowercase(Locale.ROOT)
@@ -312,11 +378,12 @@ Available actions:
 - {"act":"stop","reason":"<short Japanese reason if impossible>"}
 
 Rules:
-1. For Android system settings (e.g. wireless debugging -> developer, Wi-Fi -> wifi, Bluetooth -> bluetooth), use open_settings directly first!
-2. If the target switch is already in the desired state ([ON] or [OFF]), immediately return {"act":"done","reason":"..."}.
-3. If the target item is not visible on a scrollable screen, use {"act":"scroll","dir":"down"}.
-4. If a confirmation dialog appears for the requested action (e.g. Allow/許可/OK), tap it, then return done on the next step if the goal is satisfied.
-5. Output ONLY valid JSON."""
+1. To open an app, ALWAYS call {"act":"open_app","text":"<short app name>"} directly (use a name from Matching installed apps when shown). NEVER tap or scroll the home launcher / app drawer to find an app.
+2. For Android system settings (e.g. wireless debugging -> developer, Wi-Fi -> wifi, Bluetooth -> bluetooth), use open_settings directly first!
+3. If the target switch is already in the desired state ([ON] or [OFF]), immediately return {"act":"done","reason":"..."}.
+4. If the target item is not visible on a scrollable screen, use {"act":"scroll","dir":"down"}.
+5. If a confirmation dialog appears for the requested action (e.g. Allow/許可/OK), tap it, then return done on the next step if the goal is satisfied.
+6. Output ONLY valid JSON."""
 
         // GBNF grammar guaranteeing strict single-object JSON action output.
         private const val ACTION_GRAMMAR = """
