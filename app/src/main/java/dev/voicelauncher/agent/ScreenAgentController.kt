@@ -398,7 +398,7 @@ class ScreenAgentController(
         // 4. Universal eSpeak IPA + ICU phonetic fallback (same engine as 1-tap voice launch)
         val directFallback = appMatcher.classifyFallback(phrase, apps, limit = 4)
         directFallback.autoLaunchApp?.let { return it }
-        if (isExplicitAppName && directFallback.candidates.isNotEmpty() && directFallback.topScore >= 0.55) {
+        if (isExplicitAppName && directFallback.candidates.isNotEmpty() && directFallback.topScore >= 0.72 && directFallback.margin >= 0.05) {
             return directFallback.candidates.first()
         }
 
@@ -408,8 +408,8 @@ class ScreenAgentController(
         for (chunk in chunks) {
             val fc = appMatcher.classifyFallback(chunk, apps, limit = 2)
             fc.autoLaunchApp?.let { return it }
-            val threshold = if (isExplicitAppName) 0.58 else 0.78
-            val minMargin = if (isExplicitAppName) 0.04 else 0.06
+            val threshold = if (isExplicitAppName) 0.74 else 0.78
+            val minMargin = if (isExplicitAppName) 0.05 else 0.06
             if (fc.candidates.isNotEmpty() && fc.topScore >= threshold && fc.margin >= minMargin && fc.topScore > bestChunkScore) {
                 bestChunkScore = fc.topScore
                 bestChunkApp = fc.candidates.first()
@@ -487,7 +487,7 @@ class ScreenAgentController(
             val candidates = findCandidateAppsForGoal(goal)
             val frequent = findFrequentInstalledApps(snap, limit = 10)
             buildString {
-                append("app=home_launcher (DO NOT tap or scroll launcher UI; use open_app or open_settings directly!)\n")
+                append("app=home_launcher (use open_app with an EXACT app name from the lists below, or open_settings; never invent an app name from a song/topic/person)\n")
                 if (candidates.isNotEmpty()) {
                     append("Matching installed apps: ")
                         .append(candidates.joinToString(", ") { it.label })
@@ -555,7 +555,7 @@ Actions:
 {"act":"open_settings","target":"developer"|"wifi"|"bluetooth"|"display"|"sound"|"battery"|"apps"|"accessibility"|"main"}
 {"act":"open_app","text":"<app>"} | {"act":"tap","id":<id>} | {"act":"type","id":<id>,"text":"<text>"} | {"act":"scroll","dir":"down"|"up"} | {"act":"back"} | {"act":"done","reason":"<ja>"} | {"act":"stop","reason":"<ja>"}
 Rules:
-1. Open apps with open_app (never tap/scroll home launcher). Use open_settings for Android settings.
+1. Open apps with open_app using an exact installed app name (never tap/scroll home launcher or invent app names). Use open_settings for Android settings.
 2. In chat apps, verify header/placeholder matches target person/bot; if wrong chat, tap Back first.
 3. If target item/song is not visible and Search/検索 is shown, tap Search first instead of scrolling.
 4. Use type ONLY on role=edit. Once text is in edit, tap Send/送信/Search instead of typing again.
