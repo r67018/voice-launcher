@@ -1295,6 +1295,7 @@ class MainActivity : ComponentActivity() {
 
     private fun launchApp(packageName: String) {
         val intent = packageManager.getLaunchIntentForPackage(packageName) ?: return
+        playHeavyThudHaptic()
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(intent)
         appMatcher.recordLaunch(packageName)
