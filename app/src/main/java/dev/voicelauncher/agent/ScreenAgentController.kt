@@ -149,9 +149,16 @@ class ScreenAgentController(
                     "open_app" -> {
                         val name = json.optString("text", "")
                         onStatus("$name を起動中…")
-                        val ok = openAppByName(name)
-                        history.add("open_app($name) -> $ok")
-                        delay(1400)
+                        val launched = openAppByName(name)
+                        if (launched != null) {
+                            history.add("open_app($name) -> opened '${launched.label}'")
+                            delay(1400)
+                        } else {
+                            val hints = appMatcher.rankCandidates(name, appsProvider(), limit = 4)
+                                .joinToString(", ") { it.label }
+                            history.add("open_app($name) -> NOT FOUND (try one of: $hints)")
+                            delay(400)
+                        }
                     }
                     "tap" -> {
                         val id = json.optInt("id", -1)
@@ -236,26 +243,28 @@ class ScreenAgentController(
         }
     }
 
-    private fun openAppByName(name: String): Boolean {
-        if (name.isBlank()) return false
-        val match = resolveAppFromPhrase(name) ?: return false
-        val launch = context.packageManager.getLaunchIntentForPackage(match.packageName) ?: return false
+    private fun openAppByName(name: String): LaunchableApp? {
+        if (name.isBlank()) return null
+        val match = resolveAppFromPhrase(name, isExplicitAppName = true) ?: return null
+        val launch = context.packageManager.getLaunchIntentForPackage(match.packageName) ?: return null
         launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return runCatching {
+        val ok = runCatching {
             context.startActivity(launch)
             true
         }.getOrDefault(false)
+        return if (ok) match else null
     }
 
     /**
      * Resolves an installed app from either a short app name or a longer Japanese/English phrase
-     * (e.g. "松屋のモバイルオーダー" -> "松屋フーズ") by reusing AppMatcher + longest alias substring match.
+     * (e.g. "アップルミュージック" -> "Apple Music", "松屋のモバイルオーダー" -> "松屋フーズ")
+     * by reusing AppMatcher's exact + universal eSpeak IPA / ICU phonetic matcher.
      */
-    private fun resolveAppFromPhrase(phrase: String): LaunchableApp? {
+    private fun resolveAppFromPhrase(phrase: String, isExplicitAppName: Boolean = false): LaunchableApp? {
         val apps = appsProvider()
         if (apps.isEmpty()) return null
 
-        // 1. Direct AppMatcher (exact same phonetic/alias engine as 1-tap voice launch)
+        // 1. Direct exact match (fast path)
         appMatcher.match(phrase, apps).app?.let { return it }
 
         // 2. Longest normalized label/alias substring contained inside the phrase
@@ -275,21 +284,41 @@ class ScreenAgentController(
             if (bestApp != null) return bestApp
         }
 
-        // 3. Split on common particles/spaces and try AppMatcher on each chunk
-        val chunks = phrase.split(Regex("[\\s　、。,.ののをでにへからで]+"))
+        // 3. Split on common Japanese particles/spaces and try exact match on each chunk
+        val chunks = phrase.split(Regex("[\\s　、。,.のをでにへからで]+"))
             .map { it.trim() }
             .filter { it.length >= 2 }
         for (chunk in chunks) {
             appMatcher.match(chunk, apps).app?.let { return it }
         }
-        return null
+
+        // 4. Universal eSpeak IPA + ICU phonetic fallback (same engine as 1-tap voice launch)
+        val directFallback = appMatcher.classifyFallback(phrase, apps, limit = 4)
+        directFallback.autoLaunchApp?.let { return it }
+        if (isExplicitAppName && directFallback.candidates.isNotEmpty() && directFallback.topScore >= 0.55) {
+            return directFallback.candidates.first()
+        }
+
+        // 5. Phonetic fallback on individual chunks of a longer sentence (e.g. "アップルミュージックで...")
+        var bestChunkApp: LaunchableApp? = null
+        var bestChunkScore = 0.0
+        for (chunk in chunks) {
+            val fc = appMatcher.classifyFallback(chunk, apps, limit = 2)
+            fc.autoLaunchApp?.let { return it }
+            val threshold = if (isExplicitAppName) 0.58 else 0.70
+            if (fc.candidates.isNotEmpty() && fc.topScore >= threshold && fc.margin >= 0.04 && fc.topScore > bestChunkScore) {
+                bestChunkScore = fc.topScore
+                bestChunkApp = fc.candidates.first()
+            }
+        }
+        return bestChunkApp
     }
 
     private fun findCandidateAppsForGoal(goal: String): List<LaunchableApp> {
         val apps = appsProvider()
         if (apps.isEmpty()) return emptyList()
         val found = LinkedHashMap<String, LaunchableApp>()
-        resolveAppFromPhrase(goal)?.let { found[it.packageName] = it }
+        resolveAppFromPhrase(goal, isExplicitAppName = false)?.let { found[it.packageName] = it }
 
         val normGoal = dev.voicelauncher.AppCatalog.normalize(goal)
         for (app in apps) {
@@ -297,6 +326,23 @@ class ScreenAgentController(
             val terms = listOf(app.normalizedLabel) + app.normalizedAliases
             if (terms.any { it.length >= 2 && normGoal.contains(it) }) {
                 found.putIfAbsent(app.packageName, app)
+            }
+        }
+
+        // If still few candidates, add top phonetic matches from the leading chunks of the goal
+        if (found.size < 3) {
+            val chunks = goal.split(Regex("[\\s　、。,.のをでにへからで]+"))
+                .map { it.trim() }
+                .filter { it.length >= 2 }
+                .take(3)
+            for (chunk in chunks) {
+                val fc = appMatcher.classifyFallback(chunk, apps, limit = 2)
+                if (fc.topScore >= 0.58) {
+                    for (cand in fc.candidates) {
+                        if (found.size >= 6) break
+                        found.putIfAbsent(cand.packageName, cand)
+                    }
+                }
             }
         }
         return found.values.toList()
