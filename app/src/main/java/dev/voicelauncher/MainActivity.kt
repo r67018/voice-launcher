@@ -163,6 +163,23 @@ class MainActivity : ComponentActivity() {
             },
         )
 
+        val hapticBtnSizePx = (44 * density).toInt()
+        val hapticIconPadPx = (10 * density).toInt()
+        val hapticCompareButton = ImageView(this).apply {
+            setImageResource(R.drawable.ic_vibration)
+            setColorFilter(Color.argb(215, 255, 255, 255))
+            setPadding(hapticIconPadPx, hapticIconPadPx, hapticIconPadPx, hapticIconPadPx)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(32, 255, 255, 255))
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.argb(45, 255, 255, 255))
+            }
+            contentDescription = "Compare haptics"
+            setOnClickListener {
+                showHapticCompareDialog()
+            }
+        }
+
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(
@@ -174,6 +191,19 @@ class MainActivity : ComponentActivity() {
                 ).apply {
                     topMargin = (56 * density).toInt()
                     bottomMargin = (140 * density).toInt()
+                },
+            )
+            addView(
+                hapticCompareButton,
+                FrameLayout.LayoutParams(
+                    hapticBtnSizePx,
+                    hapticBtnSizePx,
+                    Gravity.TOP or Gravity.END,
+                ).apply {
+                    val statusBarRes = resources.getIdentifier("status_bar_height", "dimen", "android")
+                    val statusBarPx = if (statusBarRes > 0) resources.getDimensionPixelSize(statusBarRes) else (28 * density).toInt()
+                    topMargin = statusBarPx + (12 * density).toInt()
+                    marginEnd = (16 * density).toInt()
                 },
             )
             addView(
@@ -293,40 +323,197 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun playHeavyThudHaptic() {
-        runCatching {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                getSystemService(VibratorManager::class.java)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                getSystemService(Vibrator::class.java)
-            } ?: return
+        HapticPresets.playSelected(this)
+    }
 
-            if (!vibrator.hasVibrator()) return
+    private fun showHapticCompareDialog() {
+        val density = resources.displayMetrics.density
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
 
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                val thudSupported = vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_THUD)
-                val lowTickSupported = vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
-                if (thudSupported && lowTickSupported) {
-                    val effect = VibrationEffect.startComposition()
-                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.55f)
-                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 1.0f, 10)
-                        .compose()
-                    vibrator.vibrate(effect)
-                    return
-                } else if (thudSupported) {
-                    val effect = VibrationEffect.startComposition()
-                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 1.0f)
-                        .compose()
-                    vibrator.vibrate(effect)
-                    return
+        var selectedId = HapticPresets.getSelectedId(this)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 22f * density
+                setColor(Color.rgb(22, 22, 24))
+                setStroke((1 * density).toInt().coerceAtLeast(1), Color.argb(42, 255, 255, 255))
+            }
+            setPadding(
+                (18 * density).toInt(),
+                (18 * density).toInt(),
+                (18 * density).toInt(),
+                (16 * density).toInt(),
+            )
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((4 * density).toInt(), 0, (4 * density).toInt(), (4 * density).toInt())
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val titleText = TextView(this).apply {
+            text = "バイブレーション比較"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        }
+        val hintText = TextView(this).apply {
+            text = "タップで試聴＆そのまま適用"
+            setTextColor(Color.argb(150, 255, 255, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, (2 * density).toInt(), 0, 0)
+        }
+        titleCol.addView(titleText)
+        titleCol.addView(hintText)
+        headerRow.addView(
+            titleCol,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+        )
+
+        val closeBtn = TextView(this).apply {
+            text = "閉じる"
+            setTextColor(Color.argb(210, 255, 255, 255))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(
+                (12 * density).toInt(),
+                (6 * density).toInt(),
+                (12 * density).toInt(),
+                (6 * density).toInt(),
+            )
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 14f * density
+                setColor(Color.argb(28, 255, 255, 255))
+            }
+            setOnClickListener { dialog.dismiss() }
+        }
+        headerRow.addView(closeBtn)
+        card.addView(headerRow)
+
+        val listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (12 * density).toInt(), 0, (4 * density).toInt())
+        }
+
+        val rowUpdaters = mutableListOf<() -> Unit>()
+
+        HapticPresets.all.forEach { preset ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(
+                    (14 * density).toInt(),
+                    (12 * density).toInt(),
+                    (14 * density).toInt(),
+                    (12 * density).toInt(),
+                )
+            }
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            val nameView = TextView(this).apply {
+                text = preset.title
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.5f)
+            }
+            val descView = TextView(this).apply {
+                text = preset.subtitle
+                setTextColor(Color.argb(155, 255, 255, 255))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setPadding(0, (2 * density).toInt(), 0, 0)
+            }
+            textCol.addView(nameView)
+            textCol.addView(descView)
+            row.addView(
+                textCol,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = (10 * density).toInt()
+                },
+            )
+
+            val badgeView = TextView(this).apply {
+                text = "使用中"
+                setTextColor(Color.BLACK)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setPadding(
+                    (9 * density).toInt(),
+                    (4 * density).toInt(),
+                    (9 * density).toInt(),
+                    (4 * density).toInt(),
+                )
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 10f * density
+                    setColor(Color.WHITE)
                 }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK))
-            } else {
-                vibrator.vibrate(VibrationEffect.createOneShot(32L, 220))
+            row.addView(badgeView)
+
+            val updateRowVisual = {
+                val active = (preset.id == selectedId)
+                row.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 14f * density
+                    setColor(if (active) Color.argb(42, 255, 255, 255) else Color.argb(16, 255, 255, 255))
+                    setStroke(
+                        (1 * density).toInt().coerceAtLeast(1),
+                        if (active) Color.argb(180, 255, 255, 255) else Color.argb(24, 255, 255, 255),
+                    )
+                }
+                nameView.typeface = if (active) android.graphics.Typeface.DEFAULT_BOLD else android.graphics.Typeface.DEFAULT
+                badgeView.visibility = if (active) View.VISIBLE else View.GONE
             }
+            rowUpdaters += updateRowVisual
+            updateRowVisual()
+
+            row.setOnClickListener {
+                selectedId = preset.id
+                HapticPresets.setSelectedId(this, preset.id)
+                HapticPresets.play(this, preset.id)
+                rowUpdaters.forEach { it() }
+            }
+
+            listContainer.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    bottomMargin = (8 * density).toInt()
+                },
+            )
         }
+
+        val scrollView = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            addView(listContainer)
+        }
+        val maxListHeight = (resources.displayMetrics.heightPixels * 0.68f).toInt()
+        card.addView(
+            scrollView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                maxListHeight,
+            ),
+        )
+
+        dialog.setContentView(card)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            setLayout(
+                (resources.displayMetrics.widthPixels * 0.90f).toInt(),
+                android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        dialog.show()
     }
 
     private fun showPinMenu(app: LaunchableApp, touchRawX: Float, touchRawY: Float) {
