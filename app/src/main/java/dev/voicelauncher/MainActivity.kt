@@ -163,23 +163,6 @@ class MainActivity : ComponentActivity() {
             },
         )
 
-        val hapticBtnSizePx = (44 * density).toInt()
-        val hapticIconPadPx = (10 * density).toInt()
-        val hapticCompareButton = ImageView(this).apply {
-            setImageResource(R.drawable.ic_vibration)
-            setColorFilter(Color.argb(215, 255, 255, 255))
-            setPadding(hapticIconPadPx, hapticIconPadPx, hapticIconPadPx, hapticIconPadPx)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(Color.argb(32, 255, 255, 255))
-                setStroke((1 * density).toInt().coerceAtLeast(1), Color.argb(45, 255, 255, 255))
-            }
-            contentDescription = "Compare haptics"
-            setOnClickListener {
-                showHapticCompareDialog()
-            }
-        }
-
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
             addView(
@@ -191,19 +174,6 @@ class MainActivity : ComponentActivity() {
                 ).apply {
                     topMargin = (56 * density).toInt()
                     bottomMargin = (140 * density).toInt()
-                },
-            )
-            addView(
-                hapticCompareButton,
-                FrameLayout.LayoutParams(
-                    hapticBtnSizePx,
-                    hapticBtnSizePx,
-                    Gravity.TOP or Gravity.END,
-                ).apply {
-                    val statusBarRes = resources.getIdentifier("status_bar_height", "dimen", "android")
-                    val statusBarPx = if (statusBarRes > 0) resources.getDimensionPixelSize(statusBarRes) else (28 * density).toInt()
-                    topMargin = statusBarPx + (12 * density).toInt()
-                    marginEnd = (16 * density).toInt()
                 },
             )
             addView(
@@ -323,11 +293,55 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun playHeavyThudHaptic() {
-        HapticPresets.playSelected(this)
-    }
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Vibrator::class.java)
+            } ?: return
 
-    private fun showHapticCompareDialog() {
-        HapticStudioDialog.show(this)
+            if (!vibrator.hasVibrator()) return
+
+            // Custom-tuned PWLE v2 low-frequency sink haptic: 95Hz -> 55Hz, 50% amplitude, 90ms total (58ms body + 32ms decay).
+            val pwleEffect = runCatching {
+                val builderClass = Class.forName("android.os.VibrationEffect\$WaveformEnvelopeBuilder")
+                val builder = builderClass.getDeclaredConstructor().newInstance()
+                val setInitFreq = builderClass.getMethod("setInitialFrequencyHz", Float::class.javaPrimitiveType)
+                val addCp = builderClass.getMethod(
+                    "addControlPoint",
+                    Float::class.javaPrimitiveType,
+                    Float::class.javaPrimitiveType,
+                    Long::class.javaPrimitiveType,
+                )
+                val build = builderClass.getMethod("build")
+                setInitFreq.invoke(builder, 95f)
+                addCp.invoke(builder, 0.50f, 55f, 58L)
+                addCp.invoke(builder, 0.0f, 55f, 32L)
+                build.invoke(builder) as? VibrationEffect
+            }.getOrNull()
+
+            if (pwleEffect != null) {
+                vibrator.vibrate(pwleEffect)
+                return
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_THUD)
+            ) {
+                val effect = VibrationEffect.startComposition()
+                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 0.50f)
+                    .compose()
+                vibrator.vibrate(effect)
+                return
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK))
+            } else {
+                vibrator.vibrate(VibrationEffect.createOneShot(32L, 140))
+            }
+        }
     }
 
     private fun showPinMenu(app: LaunchableApp, touchRawX: Float, touchRawY: Float) {
