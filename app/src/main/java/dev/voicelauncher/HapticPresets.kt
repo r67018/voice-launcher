@@ -47,7 +47,7 @@ object HapticPresets {
     private const val KEY_CUSTOM_PRIMITIVE = "custom_primitive"
     private const val KEY_CUSTOM_PRIM_SCALE_PCT = "custom_prim_scale_pct"
 
-    const val DEFAULT_ID = "current_lowtick_thud"
+    const val DEFAULT_ID = "sink_lift_balanced"
     const val CUSTOM_ID = "custom"
 
     val primitiveKeys: List<Pair<String, String>> = listOf(
@@ -63,8 +63,23 @@ object HapticPresets {
 
     val all: List<HapticPreset> = listOf(
         HapticPreset(
+            id = "sink_lift_balanced",
+            title = "沈み込み→起動（標準・静か）",
+            subtitle = "60→52→115Hz / 80ms — 静かに沈んで下からスッと立ち上がる",
+        ),
+        HapticPreset(
+            id = "sink_lift_deep",
+            title = "沈み込み→起動（深め・しっとり）",
+            subtitle = "58→50→102Hz / 92ms — より深く沈み込んで温かく持ち上がる",
+        ),
+        HapticPreset(
+            id = "sink_lift_crisp",
+            title = "沈み込み→起動（軽快・短め）",
+            subtitle = "65→55→125Hz / 66ms — 連発しても疲れない軽やかな起動感",
+        ),
+        HapticPreset(
             id = "current_lowtick_thud",
-            title = "現在: LowTick + Thud",
+            title = "LowTick + Thud",
             subtitle = "LOW_TICK(0.55) + 10ms + THUD(1.0) — 軽めの前置き＋深いドスン",
         ),
         HapticPreset(
@@ -237,8 +252,35 @@ object HapticPresets {
             return fallbackHeavyClick()
         }
 
-        if (presetId == "pwle_subbass") {
-            buildPwleEnvelope(
+        when (presetId) {
+            "sink_lift_balanced" -> buildPwleCurve(
+                initialHz = 60f,
+                points = listOf(
+                    Triple(0.40f, 52f, 24L),
+                    Triple(0.62f, 115f, 32L),
+                    Triple(0.0f, 130f, 24L),
+                ),
+            )?.let { return it }
+
+            "sink_lift_deep" -> buildPwleCurve(
+                initialHz = 58f,
+                points = listOf(
+                    Triple(0.48f, 50f, 28L),
+                    Triple(0.68f, 102f, 38L),
+                    Triple(0.0f, 115f, 26L),
+                ),
+            )?.let { return it }
+
+            "sink_lift_crisp" -> buildPwleCurve(
+                initialHz = 65f,
+                points = listOf(
+                    Triple(0.36f, 55f, 20L),
+                    Triple(0.56f, 125f, 26L),
+                    Triple(0.0f, 138f, 20L),
+                ),
+            )?.let { return it }
+
+            "pwle_subbass" -> buildPwleEnvelope(
                 startHz = 95f,
                 endHz = 55f,
                 amp = 1.0f,
@@ -313,6 +355,17 @@ object HapticPresets {
         amp: Float,
         bodyMs: Long,
         decayMs: Long,
+    ): VibrationEffect? = buildPwleCurve(
+        initialHz = startHz,
+        points = listOf(
+            Triple(amp.coerceIn(0.05f, 1.0f), endHz, bodyMs),
+            Triple(0.0f, endHz, decayMs),
+        ),
+    )
+
+    private fun buildPwleCurve(
+        initialHz: Float,
+        points: List<Triple<Float, Float, Long>>,
     ): VibrationEffect? {
         return runCatching {
             val builderClass = Class.forName("android.os.VibrationEffect\$WaveformEnvelopeBuilder")
@@ -326,12 +379,15 @@ object HapticPresets {
             )
             val build = builderClass.getMethod("build")
 
-            val safeStart = startHz.coerceIn(50f, 170f)
-            val safeEnd = endHz.coerceIn(50f, 170f)
-            val safeAmp = amp.coerceIn(0.05f, 1.0f)
-            setInitFreq.invoke(builder, safeStart)
-            addCp.invoke(builder, safeAmp, safeEnd, bodyMs.coerceAtLeast(20L))
-            addCp.invoke(builder, 0.0f, safeEnd, decayMs.coerceAtLeast(20L))
+            setInitFreq.invoke(builder, initialHz.coerceIn(50f, 170f))
+            for ((amp, hz, durationMs) in points) {
+                addCp.invoke(
+                    builder,
+                    amp.coerceIn(0.0f, 1.0f),
+                    hz.coerceIn(50f, 170f),
+                    durationMs.coerceAtLeast(20L),
+                )
+            }
             build.invoke(builder) as? VibrationEffect
         }.onFailure { e ->
             Log.w(TAG, "PWLE v2 unavailable, falling back", e)
