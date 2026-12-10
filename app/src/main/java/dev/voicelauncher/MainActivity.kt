@@ -1003,8 +1003,7 @@ class MainActivity : ComponentActivity() {
         val (durGuardFailed, durDbg) = checkDurGuard(spoken, effectiveLogProb)
         val lowMarginGuard = (effectiveLogProb < LOW_MARGIN_LOG_PROB && effectiveMargin < LOW_MARGIN_THRESHOLD) ||
             (effectiveMargin < 0.08f)
-        val minLogProbForMargin = if (effectiveMargin >= 1.50f) -1.85f else MIN_TRIE_LOG_PROB
-        if (effectiveLogProb < minLogProbForMargin || durGuardFailed || lowMarginGuard) {
+        if (effectiveLogProb < MIN_TRIE_LOG_PROB || durGuardFailed || lowMarginGuard) {
             if (durGuardFailed && effectiveLogProb >= MIN_TRIE_LOG_PROB) {
                 Log.d(TAG, "Dur/Len guard rejected '$spoken' (dur=${durMs.toInt()}ms, $durDbg, logp=${"%.2f".format(effectiveLogProb)})")
             } else if (lowMarginGuard && effectiveLogProb >= MIN_TRIE_LOG_PROB) {
