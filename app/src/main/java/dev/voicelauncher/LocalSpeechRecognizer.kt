@@ -7,6 +7,10 @@ import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.util.Log
+import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserGtcrnModelConfig
+import com.k2fsa.sherpa.onnx.OfflineSpeechDenoiserModelConfig
+import com.k2fsa.sherpa.onnx.OnlineSpeechDenoiser
+import com.k2fsa.sherpa.onnx.OnlineSpeechDenoiserConfig
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
@@ -48,6 +52,7 @@ private data class SpeculativeDecodeResult(
 )
 
 class LocalSpeechRecognizer(context: Context) : Closeable {
+    private val appContext = context.applicationContext
     private val nativeLibDir: String? = context.applicationInfo?.nativeLibraryDir
     private val modelsDir = File(context.filesDir, "models")
     private val recordingsDir = File(context.filesDir, "recordings")
@@ -55,6 +60,8 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
     private var engine: TranscribeEngine? = null
     private var vad: Vad? = null
     private val vadLock = Any()
+    private var denoiser: OnlineSpeechDenoiser? = null
+    private val denoiserLock = Any()
 
     @Volatile
     private var lastModelTouchMs: Long = 0L
@@ -117,7 +124,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 model = vadModel.absolutePath,
                 threshold = 0.18f,
                 minSilenceDuration = 0.14f,
-                minSpeechDuration = 0.05f,
+                minSpeechDuration = 0.10f,
                 windowSize = WINDOW_SIZE,
                 maxSpeechDuration = 3.5f,
             ),
@@ -126,6 +133,39 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
             provider = "cpu",
         )
         vad = Vad(assetManager = null, config = vadConfig)
+
+        val gtcrnModel = File(modelsDir, "gtcrn_simple.onnx")
+        if (!gtcrnModel.exists()) {
+            runCatching {
+                modelsDir.mkdirs()
+                appContext.assets.open("models/gtcrn_simple.onnx").use { input ->
+                    gtcrnModel.outputStream().use { output -> input.copyTo(output) }
+                }
+            }.onFailure { e ->
+                Log.w(TAG, "Failed to extract gtcrn_simple.onnx from assets: ${e.message}")
+            }
+        }
+        if (gtcrnModel.exists()) {
+            runCatching {
+                val d0 = System.currentTimeMillis()
+                val d = OnlineSpeechDenoiser(
+                    assetManager = null,
+                    config = OnlineSpeechDenoiserConfig(
+                        model = OfflineSpeechDenoiserModelConfig(
+                            gtcrn = OfflineSpeechDenoiserGtcrnModelConfig(model = gtcrnModel.absolutePath),
+                            numThreads = 1,
+                            provider = "cpu",
+                        ),
+                    ),
+                )
+                d.run(FloatArray(WINDOW_SIZE), SAMPLE_RATE)
+                d.reset()
+                denoiser = d
+                Log.d(TAG, "GTCRN OnlineSpeechDenoiser initialized in ${System.currentTimeMillis() - d0}ms (frameShift=${d.frameShiftInSamples})")
+            }.onFailure { e ->
+                Log.w(TAG, "GTCRN OnlineSpeechDenoiser init failed, falling back to HPF-only: ${e.message}")
+            }
+        }
         Log.d(TAG, "ASR (${ggufModel.name}, threads=$threads, libDir=$nativeLibDir) + Silero VAD initialized")
     }
 
@@ -212,6 +252,8 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         val ringBuf = FloatArray(HISTORY_SAMPLES)
         var totalWritten = 0L
         var noiseFloor = 0.0025f
+        var vadNoiseFloor = 0.0020f
+        var smoothVadGain = 1.0f
         var hpfPrevX = 0f
         var hpfPrevY = 0f
 
@@ -224,6 +266,9 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         var specSegLen = 0
         var specInvalidated = false
 
+        synchronized(denoiserLock) {
+            denoiser?.reset()
+        }
         audioRecord.startRecording()
         try {
             while (currentCoroutineContext().isActive) {
@@ -255,19 +300,65 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     noiseFloor
                 }.coerceIn(0.0006f, 0.015f)
 
-                val gate = maxOf(noiseFloor * 1.5f, 0.0009f)
-                if (rms <= gate) {
+                // Smooth noise-gated pre-VAD expander on HPF'd audio:
+                // - 1.0x during silence/room-hum so GTCRN & Silero VAD stay calm (zero 3s hangs)
+                // - Smoothly boosts soft muttering ("ボソ声") up to 16.0x (targeting RMS ~0.08)
+                //   before GTCRN so quiet voice is extracted while sniffles/taps are suppressed.
+                val vadGate = maxOf(noiseFloor * 1.35f, 0.0007f)
+                val targetVadGain = if (rms <= vadGate) {
+                    1.0f
+                } else {
+                    val g = (0.08f / rms).coerceIn(1.0f, 16.0f)
+                    val ramp = (((rms / vadGate) - 1.0f) * 2.5f).coerceIn(0f, 1f)
+                    1.0f + (g - 1.0f) * ramp
+                }
+                smoothVadGain = if (targetVadGain > smoothVadGain) {
+                    smoothVadGain * 0.45f + targetVadGain * 0.55f
+                } else {
+                    smoothVadGain * 0.85f + targetVadGain * 0.15f
+                }
+                val boostedVad = if (smoothVadGain > 1.02f) {
+                    FloatArray(read) { i -> (hpfBuffer[i] * smoothVadGain).coerceIn(-1f, 1f) }
+                } else if (read == WINDOW_SIZE) {
+                    hpfBuffer
+                } else {
+                    hpfBuffer.copyOf(read)
+                }
+
+                // Neural voice extraction (GTCRN): suppresses non-speech impulses (taps, knocks, sniffles)
+                // before Silero VAD and waveform visualization, while ringBuf preserves clean raw PCM for ASR.
+                val vadSamples = synchronized(denoiserLock) {
+                    val d = denoiser
+                    if (d != null) d.run(boostedVad, SAMPLE_RATE).samples else boostedVad
+                }
+                val vadRms = if (vadSamples.isNotEmpty()) {
+                    var vSum = 0.0
+                    for (s in vadSamples) vSum += (s * s).toDouble()
+                    kotlin.math.sqrt(vSum / vadSamples.size).toFloat()
+                } else {
+                    0f
+                }
+                vadNoiseFloor = if (vadRms < vadNoiseFloor) {
+                    vadNoiseFloor * 0.90f + vadRms * 0.10f
+                } else if (vadRms < vadNoiseFloor * 1.6f) {
+                    vadNoiseFloor * 0.985f + vadRms * 0.015f
+                } else {
+                    vadNoiseFloor
+                }.coerceIn(0.0006f, 0.025f)
+
+                val visualGate = maxOf(vadNoiseFloor * 1.8f, 0.0035f)
+                if (vadRms <= visualGate || vadSamples.isEmpty()) {
                     bandLevels.fill(0f)
                 } else {
-                    val ratio = rms / gate
+                    val ratio = vadRms / visualGate
                     val voiceEnergy = (kotlin.math.ln(ratio.toDouble()) / kotlin.math.ln(6.5)).toFloat().coerceIn(0.15f, 1f)
                     var maxMag = 1e-6f
                     for (b in BAND_COEFFS.indices) {
                         val coeff = BAND_COEFFS[b]
                         var s1 = 0f
                         var s2 = 0f
-                        for (i in 0 until read) {
-                            val s0 = hpfBuffer[i] + coeff * s1 - s2
+                        for (i in vadSamples.indices) {
+                            val s0 = vadSamples[i] + coeff * s1 - s2
                             s2 = s1
                             s1 = s0
                         }
@@ -283,29 +374,10 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 }
                 onAudioBands(bandLevels)
 
-                // Noise-gated pre-VAD expander on HPF'd audio:
-                // - 1.0x during silence/room-hum so Silero VAD closes crisply (zero 3s hangs)
-                // - Boosts soft muttering ("ボソ声") smoothly up to 16.0x (targeting RMS ~0.08)
-                //   so Silero VAD catches quiet whispers even in silent late-night rooms.
-                val vadGate = maxOf(noiseFloor * 1.35f, 0.0007f)
-                val vadGain = if (rms <= vadGate) {
-                    1.0f
-                } else {
-                    val targetGain = (0.08f / rms).coerceIn(1.0f, 16.0f)
-                    val ramp = (((rms / vadGate) - 1.0f) * 2.5f).coerceIn(0f, 1f)
-                    1.0f + (targetGain - 1.0f) * ramp
-                }
-                val vadSamples = if (vadGain > 1.02f) {
-                    FloatArray(read) { i -> (hpfBuffer[i] * vadGain).coerceIn(-1f, 1f) }
-                } else if (read == WINDOW_SIZE) {
-                    hpfBuffer
-                } else {
-                    hpfBuffer.copyOf(read)
-                }
                 val readySegments = mutableListOf<Pair<FloatArray, FloatArray>>()
                 var vadSpeechNow = false
                 synchronized(vadLock) {
-                    if (vad != null) {
+                    if (vad != null && vadSamples.isNotEmpty()) {
                         activeVad.acceptWaveform(vadSamples)
                         vadSpeechNow = activeVad.isSpeechDetected()
                         while (!activeVad.empty()) {
@@ -358,8 +430,8 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                             specInvalidated = false
                         }
 
-                        val voiceRmsThreshold = maxOf(noiseFloor * 1.35f, 0.0008f)
-                        if (rms > voiceRmsThreshold) {
+                        val voiceRmsThreshold = maxOf(vadNoiseFloor * 1.45f, 0.0035f)
+                        if (vadRms > voiceRmsThreshold) {
                             lastVoiceSample = totalWritten
                             if (specJob != null && totalWritten > specEndSample) {
                                 specInvalidated = true
@@ -592,6 +664,10 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         synchronized(vadLock) {
             vad?.release()
             vad = null
+        }
+        synchronized(denoiserLock) {
+            denoiser?.release()
+            denoiser = null
         }
         engine?.close()
         engine = null
