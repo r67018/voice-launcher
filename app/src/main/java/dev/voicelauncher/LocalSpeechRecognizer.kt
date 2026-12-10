@@ -123,7 +123,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
             sileroVadModelConfig = SileroVadModelConfig(
                 model = vadModel.absolutePath,
                 threshold = 0.18f,
-                minSilenceDuration = 0.14f,
+                minSilenceDuration = 0.10f,
                 minSpeechDuration = 0.10f,
                 windowSize = WINDOW_SIZE,
                 maxSpeechDuration = 3.5f,
@@ -315,7 +315,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 smoothVadGain = if (targetVadGain > smoothVadGain) {
                     smoothVadGain * 0.45f + targetVadGain * 0.55f
                 } else {
-                    smoothVadGain * 0.85f + targetVadGain * 0.15f
+                    smoothVadGain * 0.55f + targetVadGain * 0.45f
                 }
                 val boostedVad = if (smoothVadGain > 1.02f) {
                     FloatArray(read) { i -> (hpfBuffer[i] * smoothVadGain).coerceIn(-1f, 1f) }
@@ -440,24 +440,33 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                             val activeSpecNow = specJob
                             val quietSamples = totalWritten - lastVoiceSample
 
-                            // Confidence-gated early fire: if speculative decode already finished with high confidence
+                            // 2-tier confidence-gated early fire: if speculative decode already finished
                             // and the matched app is not a prefix of another app, launch without waiting for full VAD tail.
+                            // Tier 1 (ultra-confident): fires at 64ms quiet; Tier 2 (confident): fires at 96ms quiet.
                             if (
                                 activeSpecNow != null &&
                                 !specInvalidated &&
                                 activeSpecNow.isCompleted &&
                                 !recordOnly &&
-                                quietSamples >= 3L * WINDOW_SIZE
+                                quietSamples >= 2L * WINDOW_SIZE
                             ) {
                                 val specOut = runCatching { activeSpecNow.getCompleted() }.getOrNull()
+                                val trCand = specOut?.tr
+                                val unanimous = trCand != null && trCand.nbest.size >= 2 &&
+                                    trCand.nbest.drop(1).all { isSameApp(trCand.text, it.first) }
+                                val tier1 = trCand != null &&
+                                    trCand.avgLogProb > -0.60f &&
+                                    (trCand.beamMargin >= 1.00f || unanimous)
+                                val tier2 = trCand != null &&
+                                    quietSamples >= 3L * WINDOW_SIZE &&
+                                    trCand.avgLogProb > -0.95f &&
+                                    (trCand.beamMargin >= 0.65f || unanimous)
                                 if (
                                     specOut != null &&
-                                    specOut.tr.text.isNotEmpty() &&
-                                    specOut.tr.avgLogProb > -0.60f &&
-                                    canEarlyFire(specOut.tr.text) &&
-                                    (specOut.tr.beamMargin >= 1.20f ||
-                                        (specOut.tr.nbest.size >= 2 &&
-                                            specOut.tr.nbest.drop(1).all { isSameApp(specOut.tr.text, it.first) }))
+                                    trCand != null &&
+                                    trCand.text.isNotEmpty() &&
+                                    (tier1 || tier2) &&
+                                    canEarlyFire(trCand.text)
                                 ) {
                                     lastModelTouchMs = System.currentTimeMillis()
                                     val quietMs = (quietSamples * 1000L) / SAMPLE_RATE
@@ -530,7 +539,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     val activeSpec = specJob
                     val canUseSpec = activeSpec != null &&
                         !specInvalidated &&
-                        abs(segSamples.size - specSegLen) <= WINDOW_SIZE * 2
+                        abs(segSamples.size - specSegLen) <= WINDOW_SIZE * 4
                     specJob = null
                     specInvalidated = false
 
