@@ -384,8 +384,9 @@ class ScreenAgentController(
         for (chunk in chunks) {
             val fc = appMatcher.classifyFallback(chunk, apps, limit = 2)
             fc.autoLaunchApp?.let { return it }
-            val threshold = if (isExplicitAppName) 0.58 else 0.70
-            if (fc.candidates.isNotEmpty() && fc.topScore >= threshold && fc.margin >= 0.04 && fc.topScore > bestChunkScore) {
+            val threshold = if (isExplicitAppName) 0.58 else 0.78
+            val minMargin = if (isExplicitAppName) 0.04 else 0.06
+            if (fc.candidates.isNotEmpty() && fc.topScore >= threshold && fc.margin >= minMargin && fc.topScore > bestChunkScore) {
                 bestChunkScore = fc.topScore
                 bestChunkApp = fc.candidates.first()
             }
@@ -408,23 +409,46 @@ class ScreenAgentController(
             }
         }
 
-        // If still few candidates, add top phonetic matches from the leading chunks of the goal
+        // Only add high-confidence phonetic chunk matches so unrelated words (e.g. song titles)
+        // never false-match random apps like "mixi2".
         if (found.size < 3) {
             val chunks = goal.split(Regex("[\\s　、。,.のをでにへからで]+"))
                 .map { it.trim() }
                 .filter { it.length >= 2 }
                 .take(3)
             for (chunk in chunks) {
-                val fc = appMatcher.classifyFallback(chunk, apps, limit = 2)
-                if (fc.topScore >= 0.58) {
-                    for (cand in fc.candidates) {
-                        if (found.size >= 6) break
+                val fc = appMatcher.classifyFallback(chunk, apps, limit = 1)
+                if (fc.autoLaunchApp != null || (fc.topScore >= 0.78 && fc.margin >= 0.06)) {
+                    val cand = fc.autoLaunchApp ?: fc.candidates.firstOrNull()
+                    if (cand != null && found.size < 6) {
                         found.putIfAbsent(cand.packageName, cand)
                     }
                 }
             }
         }
         return found.values.toList()
+    }
+
+    private fun findFrequentInstalledApps(snap: ScreenSnapshot, limit: Int = 10): List<LaunchableApp> {
+        val apps = appsProvider()
+        if (apps.isEmpty()) return emptyList()
+        val picked = LinkedHashMap<String, LaunchableApp>()
+        // 1. Apps pinned/visible on the user's home screen
+        for (el in snap.elements) {
+            val match = apps.firstOrNull { it.label.equals(el.label, ignoreCase = true) }
+            if (match != null && picked.size < limit) {
+                picked.putIfAbsent(match.packageName, match)
+            }
+        }
+        // 2. Top installed apps by local usage frequency
+        val byUsage = apps.sortedByDescending { appMatcher.usageBonus(it.packageName) }
+        for (app in byUsage) {
+            if (picked.size >= limit) break
+            if (appMatcher.usageBonus(app.packageName) > 0f) {
+                picked.putIfAbsent(app.packageName, app)
+            }
+        }
+        return picked.values.toList()
     }
 
     private fun buildPrompt(
@@ -437,12 +461,20 @@ class ScreenAgentController(
         val onHomeLauncher = snap.packageName == context.packageName
         val screenSection = if (onHomeLauncher) {
             val candidates = findCandidateAppsForGoal(goal)
-            val candText = if (candidates.isEmpty()) {
-                "(none matched directly; pass the short app name to open_app, or use open_settings)"
-            } else {
-                candidates.joinToString(", ") { it.label }
+            val frequent = findFrequentInstalledApps(snap, limit = 10)
+            buildString {
+                append("app=home_launcher (DO NOT tap or scroll launcher UI; use open_app or open_settings directly!)\n")
+                if (candidates.isNotEmpty()) {
+                    append("Matching installed apps: ")
+                        .append(candidates.joinToString(", ") { it.label })
+                        .append('\n')
+                }
+                if (frequent.isNotEmpty()) {
+                    append("Frequently used apps: ")
+                        .append(frequent.joinToString(", ") { it.label })
+                        .append('\n')
+                }
             }
-            "app=home_launcher (DO NOT tap or scroll launcher UI; use open_app or open_settings directly!)\nMatching installed apps: $candText\n"
         } else {
             snap.toCompactPrompt()
         }
