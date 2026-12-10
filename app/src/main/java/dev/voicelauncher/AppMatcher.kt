@@ -86,9 +86,21 @@ class AppMatcher(
             Log.w(TAG, "Skipped foreign-script alias '$cleaned' -> $packageName")
             return
         }
+        val normCleaned = AppCatalog.normalize(cleaned)
+        if (normCleaned.length < 2) {
+            Log.w(TAG, "Skipped too-short alias '$cleaned' -> $packageName")
+            return
+        }
         if (apps.isNotEmpty()) {
             val targetApp = apps.firstOrNull { it.packageName == packageName }
             if (targetApp != null) {
+                val labelTokens = targetApp.label
+                    .split(WORD_SPLIT_REGEX)
+                    .map { AppCatalog.normalize(it) }
+                    .filter { it.isNotEmpty() }
+                val isExactWordToken = normCleaned in labelTokens
+                val isSubstringOfLabel = targetApp.normalizedLabel.contains(normCleaned) ||
+                    targetApp.normalizedAliases.any { it.contains(normCleaned) }
                 val ipaReady = runCatching {
                     phoneticMatcher.indexApps(apps)
                     true
@@ -96,6 +108,25 @@ class AppMatcher(
                 if (ipaReady) {
                     val qIpa = phoneticMatcher.toBroadIpa(cleaned)
                     val targetScore = phoneticMatcher.scoreApp(cleaned, qIpa, targetApp)
+                    // Language-independent phonetic poison guard:
+                    // 1. Very short utterances (<= 4 IPA symbols: fillers, grunts, breaths in any language)
+                    //    must be an exact word token of the app label or have high phonetic similarity (>= 0.68).
+                    if (!isExactWordToken && qIpa.length <= 4 && targetScore < 0.68) {
+                        Log.w(
+                            TAG,
+                            "Skipped short low-similarity alias '$cleaned' (ipa='$qIpa', score=${"%.2f".format(targetScore)}) -> ${targetApp.label}",
+                        )
+                        return
+                    }
+                    // 2. Any non-substring alias must have meaningful phonetic similarity (>= 0.42)
+                    //    so unrelated ASR hallucinations are never memorized into the Trie.
+                    if (!isSubstringOfLabel && targetScore < 0.42) {
+                        Log.w(
+                            TAG,
+                            "Skipped phonetically unrelated alias '$cleaned' (ipa='$qIpa', score=${"%.2f".format(targetScore)}) -> ${targetApp.label}",
+                        )
+                        return
+                    }
                     var bestOtherScore = 0.0
                     var bestOtherLabel = ""
                     for (other in apps) {
@@ -434,6 +465,7 @@ class AppMatcher(
         private const val TAG = "VoiceLauncher"
         private const val PREF_PREFIX = "disambig:"
         private const val LEARNED_PREFIX = "learned:"
+        private val WORD_SPLIT_REGEX = Regex("[\\s\\p{Punct}・：:　]+")
 
         // Universal IPA articulatory consonant classes (labial, velar, alveolar, sibilant, liquid).
         private val PHONETIC_GROUPS = listOf("pbfvh", "kgcq", "td", "szj", "lr", "mn")
