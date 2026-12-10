@@ -378,7 +378,11 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
         // Non-clickable texts (priority == 2) are placed in pageTexts WITHOUT numeric IDs so
         // small LLMs never mistakenly tap or type into static page titles like "Search".
         val selected = mutableListOf<RawElement>()
-        val p0 = raw.filter { it.priority == 0 }
+        val seenBtnLabels = HashSet<String>()
+        val p0 = raw.filter { r ->
+            if (r.priority != 0) return@filter false
+            if (r.role == "btn") seenBtnLabels.add(r.label) else true
+        }
         val p1 = raw.filter { it.priority == 1 }
         val pageTexts = raw.filter { it.priority == 2 }
             .map { it.label }
@@ -441,24 +445,23 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
         val root = rootInActiveWindow ?: return false
         var target = findEditableNodeAtBounds(root, el.bounds)
 
-        // Many apps (e.g. Apple Music, YouTube) show a clickable search-bar container that only
-        // reveals/focuses the real EditText after tapping it.
-        if (target == null) {
+        // Many apps (e.g. SearchView / AutoCompleteTextView overlays) do not activate their
+        // query listener or IME until actually tapped and focused first.
+        if (target == null || !target.isFocused) {
             dispatchTap(el.bounds.exactCenterX(), el.bounds.exactCenterY())
-            runCatching { Thread.sleep(450) }
+            runCatching { Thread.sleep(400) }
             val freshRoot = rootInActiveWindow ?: return false
-            target = findEditableNodeAtBounds(freshRoot, el.bounds)
-                ?: findFocusedOrFirstEditable(freshRoot)
+            target = findFocusedOrFirstEditable(freshRoot)
+                ?: findEditableNodeAtBounds(freshRoot, el.bounds)
         }
 
         if (target != null) {
             target.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
             val args = Bundle().apply {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
             if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                runCatching { Thread.sleep(150) }
+                runCatching { Thread.sleep(220) }
                 // Submit search / confirm input via IME Enter action (API 30+)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
