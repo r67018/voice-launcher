@@ -35,11 +35,17 @@ data class ScreenSnapshot(
     val packageName: String,
     val scrollable: Boolean,
     val elements: List<ScreenElement>,
+    val pageTexts: List<String> = emptyList(),
 ) {
     fun toCompactPrompt(): String {
         val sb = StringBuilder()
         sb.append("app=").append(packageName)
             .append(" scrollable=").append(scrollable).append('\n')
+        if (pageTexts.isNotEmpty()) {
+            sb.append("texts: ")
+                .append(pageTexts.joinToString(" | ") { it.replace('\n', ' ') })
+                .append('\n')
+        }
         for (el in elements) {
             sb.append('[').append(el.id).append("] ")
                 .append(el.role).append(" \"")
@@ -244,8 +250,14 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
 
         fun isEditableNode(node: AccessibilityNodeInfo): Boolean {
             if (node.isEditable) return true
-            val c = node.className?.toString() ?: return false
-            return c.contains("EditText", ignoreCase = true)
+            val c = node.className?.toString() ?: ""
+            if (c.contains("EditText", ignoreCase = true) ||
+                c.contains("AutoCompleteTextView", ignoreCase = true)
+            ) {
+                return true
+            }
+            val desc = node.contentDescription?.toString() ?: ""
+            return desc.contains("edit field", ignoreCase = true)
         }
 
         fun hasEditableChild(node: AccessibilityNodeInfo, depth: Int = 0): Boolean {
@@ -347,17 +359,19 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
 
         // Prioritize inputs, switches, buttons, and top/bottom navigation bars so dense feeds
         // never push Search tabs or action buttons out of the snapshot.
+        // Non-clickable texts (priority == 2) are placed in pageTexts WITHOUT numeric IDs so
+        // small LLMs never mistakenly tap or type into static page titles like "Search".
         val selected = mutableListOf<RawElement>()
         val p0 = raw.filter { it.priority == 0 }
         val p1 = raw.filter { it.priority == 1 }
-        val p2 = raw.filter { it.priority == 2 }.take(6)
+        val pageTexts = raw.filter { it.priority == 2 }
+            .map { it.label }
+            .distinct()
+            .take(6)
 
         selected.addAll(p0.take(maxElements))
         if (selected.size < maxElements) {
             selected.addAll(p1.take(maxElements - selected.size))
-        }
-        if (selected.size < maxElements) {
-            selected.addAll(p2.take(maxElements - selected.size))
         }
 
         val ordered = selected.sortedWith(compareBy<RawElement> { it.bounds.top / 48 }.thenBy { it.bounds.left })
@@ -377,6 +391,7 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
             packageName = pkg,
             scrollable = scrollable,
             elements = elements,
+            pageTexts = pageTexts,
         )
     }
 
@@ -448,7 +463,8 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
     private fun isEditable(node: AccessibilityNodeInfo): Boolean {
         if (node.isEditable) return true
         val c = node.className?.toString() ?: return false
-        return c.contains("EditText", ignoreCase = true)
+        return c.contains("EditText", ignoreCase = true) ||
+            c.contains("AutoCompleteTextView", ignoreCase = true)
     }
 
     private fun findEditableNodeAtBounds(node: AccessibilityNodeInfo, target: Rect): AccessibilityNodeInfo? {
