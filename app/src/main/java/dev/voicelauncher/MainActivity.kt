@@ -8,9 +8,11 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
@@ -62,6 +64,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var languageProfile: LanguageProfile
     private lateinit var speechRecognizer: LocalSpeechRecognizer
     private lateinit var appMatcher: AppMatcher
+    private lateinit var monochromeIconRenderer: MonochromeIconRenderer
 
     @Volatile
     private var installedApps: List<LaunchableApp> = emptyList()
@@ -74,11 +77,12 @@ class MainActivity : ComponentActivity() {
     private val packageChangeReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             appsDirty = true
+            if (::monochromeIconRenderer.isInitialized) {
+                monochromeIconRenderer.clearCache()
+            }
         }
     }
     private var isPreparing = false
-    private var manualMicOverride = false
-    private var manualMicPaused = false
     private var duckFocusRequest: AudioFocusRequest? = null
     private var listeningJob: Job? = null
     private var swipeStartX = 0f
@@ -110,8 +114,6 @@ class MainActivity : ComponentActivity() {
             visibility = View.GONE
             contentDescription = "Stop voice input"
             setOnClickListener {
-                manualMicPaused = true
-                manualMicOverride = false
                 stopListening()
             }
         }
@@ -125,9 +127,7 @@ class MainActivity : ComponentActivity() {
             contentDescription = "Start voice input"
             visibility = View.GONE
             setOnClickListener {
-                if (modelsReady) {
-                    manualMicPaused = false
-                    manualMicOverride = true
+                if (modelsReady && !appDrawerView.isOpen && pickerContainer.visibility != View.VISIBLE) {
                     startListening()
                 }
             }
@@ -219,13 +219,6 @@ class MainActivity : ComponentActivity() {
                     FrameLayout.LayoutParams.MATCH_PARENT,
                 ),
             )
-            setOnClickListener {
-                if (modelsReady && !appDrawerView.isOpen && pickerContainer.visibility != View.VISIBLE && listeningJob?.isActive != true) {
-                    manualMicPaused = false
-                    manualMicOverride = true
-                    startListening()
-                }
-            }
         }
         setContentView(root)
 
@@ -237,7 +230,7 @@ class MainActivity : ComponentActivity() {
                         appDrawerView.isOpen -> closeAppDrawer()
                         pickerContainer.visibility == View.VISIBLE -> {
                             hideCandidatePicker()
-                            startOrPauseForSpeaker()
+                            updateMicIdleButtonVisibility()
                         }
                     }
                 }
@@ -248,6 +241,7 @@ class MainActivity : ComponentActivity() {
         speechRecognizer = LocalSpeechRecognizer(this)
         speechRecognizer.language = languageProfile.recognizerLanguage
         appMatcher = AppMatcher(this, languageProfile)
+        monochromeIconRenderer = MonochromeIconRenderer(this)
         installedApps = AppCatalog.load(this, appMatcher.getLearnedAliases(), languageProfile.catalogLocales)
         appDrawerView.setApps(installedApps)
         renderPinnedApps()
@@ -524,24 +518,26 @@ class MainActivity : ComponentActivity() {
             return
         }
 
-        val selectableBg = TypedValue().also { tv ->
-            theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true)
-        }.resourceId
-        val iconSize = (36 * density).toInt()
+        val iconSize = (32 * density).toInt()
+        val rowCornerRadius = 16f * density
 
         for (app in pinnedApps) {
             val iconView = ImageView(this).apply {
                 scaleType = ImageView.ScaleType.FIT_CENTER
-                val cached = appDrawerView.getCachedIcon(app.packageName)
-                if (cached != null) {
-                    setImageDrawable(cached)
+                val cachedMono = monochromeIconRenderer.getCached(app.packageName)
+                if (cachedMono != null) {
+                    setImageDrawable(cachedMono)
                 } else {
                     val pkg = app.packageName
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        val loaded = runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+                    tag = pkg
+                    lifecycleScope.launch(Dispatchers.Default) {
+                        val loaded = monochromeIconRenderer.render(pkg)
+                            ?: runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
                         if (loaded != null) {
                             withContext(Dispatchers.Main) {
-                                setImageDrawable(loaded)
+                                if (tag == pkg) {
+                                    setImageDrawable(loaded)
+                                }
                             }
                         }
                     }
@@ -563,11 +559,11 @@ class MainActivity : ComponentActivity() {
                     (8 * density).toInt(),
                     (10 * density).toInt(),
                 )
-                if (selectableBg != 0) setBackgroundResource(selectableBg)
+                background = createRoundedRipple(rowCornerRadius, fillColor = null)
                 addView(
                     iconView,
                     LinearLayout.LayoutParams(iconSize, iconSize).apply {
-                        rightMargin = (16 * density).toInt()
+                        rightMargin = (18 * density).toInt()
                     },
                 )
                 addView(
@@ -655,7 +651,7 @@ class MainActivity : ComponentActivity() {
     private fun closeAppDrawer() {
         if (!appDrawerView.isOpen) return
         appDrawerView.close()
-        startOrPauseForSpeaker()
+        updateMicIdleButtonVisibility()
     }
 
     @Suppress("PrivateApi", "WrongConstant")
@@ -728,20 +724,6 @@ class MainActivity : ComponentActivity() {
         micButtonView.visibility = if (showRoundButton) View.VISIBLE else View.GONE
     }
 
-    private fun startOrPauseForSpeaker() {
-        if (!modelsReady || appDrawerView.isOpen || pickerContainer.visibility == View.VISIBLE) return
-        if (manualMicPaused || (!manualMicOverride && isSpeakerPlayingMedia())) {
-            if (!manualMicPaused) {
-                Log.d(TAG, "Built-in speaker media active -> pausing auto-listen")
-            }
-            stopListening()
-            updateStatus("")
-            updateMicIdleButtonVisibility()
-        } else if (listeningJob?.isActive != true) {
-            startListening()
-        }
-    }
-
     override fun onResume() {
         super.onResume()
         if (modelsReady) {
@@ -749,7 +731,8 @@ class MainActivity : ComponentActivity() {
                 speechRecognizer.prefetchIfCold()
             }
         }
-        startOrPauseForSpeaker()
+        updateStatus("")
+        updateMicIdleButtonVisibility()
         if (appsDirty) {
             appsDirty = false
             refreshAppsInBackground()
@@ -759,14 +742,12 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
-            startOrPauseForSpeaker()
+            updateMicIdleButtonVisibility()
         }
     }
 
     override fun onPause() {
         super.onPause()
-        manualMicOverride = false
-        manualMicPaused = false
         stopListening()
     }
 
@@ -814,9 +795,8 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 modelsReady = true
-                if (hasWindowFocus()) {
-                    startOrPauseForSpeaker()
-                }
+                updateStatus("")
+                updateMicIdleButtonVisibility()
                 // Warm up IPA phonetic index quietly in background (instant on disk cache hit).
                 lifecycleScope.launch(Dispatchers.Default) {
                     runCatching { appMatcher.prepare(installedApps) }
@@ -1197,6 +1177,88 @@ class MainActivity : ComponentActivity() {
         return (textMatches + ipaMatches).distinctBy { it.packageName }
     }
 
+    private fun createRoundedRipple(cornerRadiusPx: Float, fillColor: Int?): RippleDrawable {
+        val highlight = TypedValue().let { tv ->
+            if (theme.resolveAttribute(android.R.attr.colorControlHighlight, tv, true)) {
+                if (tv.resourceId != 0) ContextCompat.getColor(this, tv.resourceId) else tv.data
+            } else {
+                Color.argb(48, 255, 255, 255)
+            }
+        }
+        val content = fillColor?.let { color ->
+            GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = cornerRadiusPx
+                setColor(color)
+            }
+        }
+        val mask = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = cornerRadiusPx
+            setColor(Color.WHITE)
+        }
+        return RippleDrawable(ColorStateList.valueOf(highlight), content, mask)
+    }
+
+    private fun createCandidateRow(
+        app: LaunchableApp,
+        bgColor: Int,
+        onClick: () -> Unit,
+    ): LinearLayout {
+        val density = resources.displayMetrics.density
+        val iconSize = (34 * density).toInt()
+        val iconView = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            val pkg = app.packageName
+            tag = pkg
+            val cached = appDrawerView.getCachedIcon(pkg)
+            if (cached != null) {
+                setImageDrawable(cached)
+            } else {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val loaded = runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
+                    if (loaded != null) {
+                        appDrawerView.putCachedIcon(pkg, loaded)
+                        withContext(Dispatchers.Main) {
+                            if (tag == pkg) {
+                                setImageDrawable(loaded)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val labelView = TextView(this).apply {
+            text = app.label
+            setTextColor(Color.WHITE)
+            textSize = 19f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = createRoundedRipple(16f * density, fillColor = bgColor)
+            setPadding(
+                (18 * density).toInt(),
+                (13 * density).toInt(),
+                (18 * density).toInt(),
+                (13 * density).toInt(),
+            )
+            addView(
+                iconView,
+                LinearLayout.LayoutParams(iconSize, iconSize).apply {
+                    rightMargin = (16 * density).toInt()
+                },
+            )
+            addView(
+                labelView,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
+            setOnClickListener { onClick() }
+        }
+    }
+
     private fun showLearnAliasPicker(heardText: String, suggested: List<LaunchableApp>) {
         pickerContainer.removeAllViews()
         val topCandidates = suggested.take(MAX_PICKER_CANDIDATES)
@@ -1216,11 +1278,16 @@ class MainActivity : ComponentActivity() {
             ).apply { bottomMargin = 20 },
         )
 
+        val density = resources.displayMetrics.density
         val searchBox = EditText(this).apply {
             hint = "見つからない場合はアプリ名で検索..."
             setHintTextColor(Color.GRAY)
             setTextColor(Color.WHITE)
-            setBackgroundColor(Color.rgb(34, 34, 34))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 16f * density
+                setColor(Color.rgb(34, 34, 34))
+            }
             textSize = 15f
             setSingleLine(true)
             setPadding(36, 22, 36, 22)
@@ -1249,28 +1316,20 @@ class MainActivity : ComponentActivity() {
             }
 
             for (app in appsToShow) {
-                val btn = TextView(this).apply {
-                    setTextColor(Color.WHITE)
-                    setBackgroundColor(Color.rgb(28, 28, 28))
-                    textSize = 20f
-                    gravity = Gravity.CENTER
-                    text = app.label
-                    setPadding(48, 32, 48, 32)
-                    setOnClickListener {
-                        appMatcher.rememberChoice(AppCatalog.normalize(heardText), emptyList(), app.packageName)
-                        appMatcher.learnAlias(heardText, app.packageName, installedApps)
-                        hideCandidatePicker()
-                        updateStatus("Opening ${app.label}")
-                        lifecycleScope.launch(Dispatchers.Default) {
-                            val updated = loadExpandedApps()
-                            installedApps = updated
-                            lastAppSignature = appSignature(updated)
-                            val candidates = updated.flatMap { listOf(it.label) + it.aliases }.distinct()
-                            speechRecognizer.setCandidates(candidates)
-                            runCatching { appMatcher.prepare(updated) }
-                        }
-                        launchApp(app.packageName)
+                val btn = createCandidateRow(app, Color.rgb(28, 28, 28)) {
+                    appMatcher.rememberChoice(AppCatalog.normalize(heardText), emptyList(), app.packageName)
+                    appMatcher.learnAlias(heardText, app.packageName, installedApps)
+                    hideCandidatePicker()
+                    updateStatus("Opening ${app.label}")
+                    lifecycleScope.launch(Dispatchers.Default) {
+                        val updated = loadExpandedApps()
+                        installedApps = updated
+                        lastAppSignature = appSignature(updated)
+                        val candidates = updated.flatMap { listOf(it.label) + it.aliases }.distinct()
+                        speechRecognizer.setCandidates(candidates)
+                        runCatching { appMatcher.prepare(updated) }
                     }
+                    launchApp(app.packageName)
                 }
                 listContainer.addView(
                     btn,
@@ -1299,7 +1358,7 @@ class MainActivity : ComponentActivity() {
             setPadding(32, 24, 32, 24)
             setOnClickListener {
                 hideCandidatePicker()
-                if (modelsReady) startListening("Listening...")
+                updateMicIdleButtonVisibility()
             }
         }
         pickerContainer.addView(cancelBtn)
@@ -1318,28 +1377,20 @@ class MainActivity : ComponentActivity() {
         val topCandidates = candidates.take(MAX_PICKER_CANDIDATES)
 
         for (app in topCandidates) {
-            val btn = TextView(this).apply {
-                setTextColor(Color.WHITE)
-                setBackgroundColor(Color.rgb(34, 34, 34))
-                textSize = 20f
-                gravity = Gravity.CENTER
-                text = app.label
-                setPadding(48, 32, 48, 32)
-                setOnClickListener {
-                    appMatcher.rememberChoice(matchedKey, topCandidates, app.packageName)
-                    appMatcher.learnAlias(spoken, app.packageName, installedApps)
-                    hideCandidatePicker()
-                    updateStatus("Opening ${app.label}")
-                    lifecycleScope.launch(Dispatchers.Default) {
-                        val updated = loadExpandedApps()
-                        installedApps = updated
-                        lastAppSignature = appSignature(updated)
-                        val cands = updated.flatMap { listOf(it.label) + it.aliases }.distinct()
-                        speechRecognizer.setCandidates(cands)
-                        runCatching { appMatcher.prepare(updated) }
-                    }
-                    launchApp(app.packageName)
+            val btn = createCandidateRow(app, Color.rgb(34, 34, 34)) {
+                appMatcher.rememberChoice(matchedKey, topCandidates, app.packageName)
+                appMatcher.learnAlias(spoken, app.packageName, installedApps)
+                hideCandidatePicker()
+                updateStatus("Opening ${app.label}")
+                lifecycleScope.launch(Dispatchers.Default) {
+                    val updated = loadExpandedApps()
+                    installedApps = updated
+                    lastAppSignature = appSignature(updated)
+                    val cands = updated.flatMap { listOf(it.label) + it.aliases }.distinct()
+                    speechRecognizer.setCandidates(cands)
+                    runCatching { appMatcher.prepare(updated) }
                 }
+                launchApp(app.packageName)
             }
             pickerContainer.addView(
                 btn,
@@ -1358,7 +1409,7 @@ class MainActivity : ComponentActivity() {
             setPadding(32, 24, 32, 24)
             setOnClickListener {
                 hideCandidatePicker()
-                if (modelsReady) startListening("Listening...")
+                updateMicIdleButtonVisibility()
             }
         }
         pickerContainer.addView(cancelBtn)
