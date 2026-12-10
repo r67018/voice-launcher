@@ -3,6 +3,7 @@
 build/
 app/build/
 app/.cxx/
+build-llama-android/
 tools/eval_bench/build/
 models/
 third_party/

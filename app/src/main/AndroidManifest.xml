@@ -31,5 +31,18 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".agent.ScreenAgentAccessibilityService"
+            android:exported="false"
+            android:label="Voice Launcher Screen Agent"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/screen_agent_accessibility" />
+        </service>
+
     </application>
 </manifest>

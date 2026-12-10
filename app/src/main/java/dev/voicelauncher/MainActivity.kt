@@ -46,9 +46,13 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import dev.voicelauncher.agent.ScreenAgentAccessibilityService
+import dev.voicelauncher.agent.ScreenAgentController
 import dev.voicelauncher.lang.LanguageProfile
 import dev.voicelauncher.lang.LanguageProfileRegistry
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -65,6 +69,9 @@ class MainActivity : ComponentActivity() {
     private lateinit var speechRecognizer: LocalSpeechRecognizer
     private lateinit var appMatcher: AppMatcher
     private lateinit var monochromeIconRenderer: MonochromeIconRenderer
+    private lateinit var screenAgentController: ScreenAgentController
+    private val agentScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var agentJob: Job? = null
 
     @Volatile
     private var installedApps: List<LaunchableApp> = emptyList()
@@ -129,6 +136,15 @@ class MainActivity : ComponentActivity() {
             setOnClickListener {
                 if (modelsReady && !appDrawerView.isOpen && pickerContainer.visibility != View.VISIBLE) {
                     startListening()
+                }
+            }
+            setOnLongClickListener {
+                if (modelsReady && !appDrawerView.isOpen && pickerContainer.visibility != View.VISIBLE) {
+                    performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+                    startAgentListening()
+                    true
+                } else {
+                    false
                 }
             }
         }
@@ -241,6 +257,7 @@ class MainActivity : ComponentActivity() {
         speechRecognizer = LocalSpeechRecognizer(this)
         speechRecognizer.language = languageProfile.recognizerLanguage
         appMatcher = AppMatcher(this, languageProfile)
+        screenAgentController = ScreenAgentController(this, appMatcher) { installedApps }
         monochromeIconRenderer = MonochromeIconRenderer(this)
         installedApps = AppCatalog.load(this, appMatcher.getLearnedAliases(), languageProfile.catalogLocales)
         appDrawerView.setApps(installedApps)
@@ -1433,12 +1450,96 @@ class MainActivity : ComponentActivity() {
         appMatcher.recordLaunch(packageName)
     }
 
+    private fun startAgentListening() {
+        if (!ScreenAgentAccessibilityService.isConnected()) {
+            android.widget.Toast.makeText(
+                this,
+                "「Voice Launcher Screen Agent」をONにしてください",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+            runCatching {
+                startActivity(Intent(android.provider.Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            return
+        }
+        if (screenAgentController.findAgentModelFile() == null) {
+            android.widget.Toast.makeText(
+                this,
+                "エージェント用LLMモデル(.gguf)が見つかりません",
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
+
+        stopListening()
+        agentJob?.cancel()
+        agentJob = null
+
+        micButtonView.visibility = View.GONE
+        voiceWaveView.visibility = View.VISIBLE
+        voiceWaveView.setListening(true)
+        updateStatus("指示を話してください…")
+
+        listeningJob = lifecycleScope.launch {
+            try {
+                speechRecognizer.listenFreeform(
+                    onAudioBands = { bands -> voiceWaveView.updateLevels(bands) },
+                ).collect { prompt ->
+                    stopListening()
+                    if (prompt.isNotBlank()) {
+                        runScreenAgent(prompt)
+                    } else {
+                        updateStatus("")
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                Log.e(TAG, "Agent freeform listening failed", t)
+                stopListening()
+                updateStatus("")
+            }
+        }
+    }
+
+    private fun runScreenAgent(prompt: String) {
+        agentJob?.cancel()
+        agentJob = agentScope.launch {
+            try {
+                updateStatus("準備中…")
+                val result = screenAgentController.runGoal(prompt) { stepStatus ->
+                    runOnUiThread { updateStatus(stepStatus) }
+                }
+                updateStatus("")
+                android.widget.Toast.makeText(
+                    applicationContext,
+                    result.message,
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            } catch (e: CancellationException) {
+                updateStatus("")
+                throw e
+            } catch (t: Throwable) {
+                Log.e(TAG, "ScreenAgent failed", t)
+                updateStatus("")
+                android.widget.Toast.makeText(
+                    applicationContext,
+                    "エラー: ${t.message}",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
     private fun stopListening() {
         listeningJob?.cancel()
         listeningJob = null
         abandonSpeakerDucking()
         voiceWaveView.setListening(false)
         updateMicIdleButtonVisibility()
+        if (agentJob?.isActive != true) {
+            updateStatus("")
+        }
     }
 
     private fun updateStatus(text: String) {

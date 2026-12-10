@@ -1,0 +1,200 @@
+#include <jni.h>
+#include <android/log.h>
+#include <atomic>
+#include <mutex>
+#include <string>
+#include <vector>
+#include "llama.h"
+
+#define LOG_TAG "LlamaJni"
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+
+namespace {
+
+std::once_flag g_backend_once;
+
+struct LlamaHandle {
+    llama_model * model = nullptr;
+    llama_context * ctx = nullptr;
+    const llama_vocab * vocab = nullptr;
+    int32_t n_batch = 512;
+    std::mutex mu;
+};
+
+}  // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL
+Java_dev_voicelauncher_agent_LlamaEngine_nativeLoadModel(
+        JNIEnv * env,
+        jobject /* thiz */,
+        jstring modelPath,
+        jint nCtx,
+        jint nThreads) {
+    std::call_once(g_backend_once, []() {
+        llama_backend_init();
+    });
+
+    const char * path = env->GetStringUTFChars(modelPath, nullptr);
+    if (!path) return 0;
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+
+    llama_model * model = llama_model_load_from_file(path, mparams);
+    env->ReleaseStringUTFChars(modelPath, path);
+    if (!model) {
+        LOGE("Failed to load GGUF model");
+        return 0;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = nCtx > 0 ? static_cast<uint32_t>(nCtx) : 2048;
+    cparams.n_batch = 512;
+    cparams.n_threads = nThreads > 0 ? nThreads : 4;
+    cparams.n_threads_batch = cparams.n_threads;
+
+    llama_context * ctx = llama_init_from_model(model, cparams);
+    if (!ctx) {
+        LOGE("Failed to create llama_context");
+        llama_model_free(model);
+        return 0;
+    }
+
+    auto * h = new LlamaHandle();
+    h->model = model;
+    h->ctx = ctx;
+    h->vocab = llama_model_get_vocab(model);
+    h->n_batch = static_cast<int32_t>(cparams.n_batch);
+    LOGI("Loaded GGUF model (n_ctx=%u, threads=%d)", cparams.n_ctx, cparams.n_threads);
+    return reinterpret_cast<jlong>(h);
+}
+
+JNIEXPORT jstring JNICALL
+Java_dev_voicelauncher_agent_LlamaEngine_nativeComplete(
+        JNIEnv * env,
+        jobject /* thiz */,
+        jlong handlePtr,
+        jstring promptStr,
+        jstring grammarStr,
+        jint maxTokens) {
+    auto * h = reinterpret_cast<LlamaHandle *>(handlePtr);
+    if (!h || !h->ctx || !h->vocab) {
+        return env->NewStringUTF("");
+    }
+
+    std::lock_guard<std::mutex> lock(h->mu);
+
+    const char * promptChars = env->GetStringUTFChars(promptStr, nullptr);
+    std::string prompt(promptChars ? promptChars : "");
+    if (promptChars) env->ReleaseStringUTFChars(promptStr, promptChars);
+
+    std::string grammar;
+    if (grammarStr != nullptr) {
+        const char * gChars = env->GetStringUTFChars(grammarStr, nullptr);
+        if (gChars) {
+            grammar.assign(gChars);
+            env->ReleaseStringUTFChars(grammarStr, gChars);
+        }
+    }
+
+    llama_memory_clear(llama_get_memory(h->ctx), true);
+
+    int32_t n_est = static_cast<int32_t>(prompt.size()) + 16;
+    std::vector<llama_token> tokens(n_est);
+    int32_t n_tokens = llama_tokenize(
+            h->vocab,
+            prompt.c_str(),
+            static_cast<int32_t>(prompt.size()),
+            tokens.data(),
+            static_cast<int32_t>(tokens.size()),
+            true,
+            true);
+    if (n_tokens < 0) {
+        tokens.resize(static_cast<size_t>(-n_tokens));
+        n_tokens = llama_tokenize(
+                h->vocab,
+                prompt.c_str(),
+                static_cast<int32_t>(prompt.size()),
+                tokens.data(),
+                static_cast<int32_t>(tokens.size()),
+                true,
+                true);
+    }
+    if (n_tokens <= 0) {
+        LOGE("Tokenize failed: %d", n_tokens);
+        return env->NewStringUTF("");
+    }
+    tokens.resize(static_cast<size_t>(n_tokens));
+
+    // Prefill in chunks of n_batch.
+    for (int32_t off = 0; off < n_tokens; off += h->n_batch) {
+        int32_t chunk = std::min(h->n_batch, n_tokens - off);
+        llama_batch batch = llama_batch_get_one(tokens.data() + off, chunk);
+        if (llama_decode(h->ctx, batch) != 0) {
+            LOGE("llama_decode failed during prefill at offset %d", off);
+            return env->NewStringUTF("");
+        }
+    }
+
+    llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    llama_sampler * smpl = llama_sampler_chain_init(sparams);
+    if (!grammar.empty()) {
+        llama_sampler * g = llama_sampler_init_grammar(h->vocab, grammar.c_str(), "root");
+        if (g) {
+            llama_sampler_chain_add(smpl, g);
+        } else {
+            LOGE("Failed to init GBNF grammar; falling back to unconstrained greedy");
+        }
+    }
+    llama_sampler_chain_add(smpl, llama_sampler_init_greedy());
+
+    std::string out;
+    out.reserve(256);
+    int32_t limit = maxTokens > 0 ? maxTokens : 96;
+    char piece[256];
+
+    for (int32_t step = 0; step < limit; ++step) {
+        llama_token tok = llama_sampler_sample(smpl, h->ctx, -1);
+        if (llama_vocab_is_eog(h->vocab, tok)) {
+            break;
+        }
+        int32_t n = llama_token_to_piece(h->vocab, tok, piece, sizeof(piece), 0, true);
+        if (n > 0) {
+            out.append(piece, static_cast<size_t>(n));
+        }
+        llama_batch next = llama_batch_get_one(&tok, 1);
+        if (llama_decode(h->ctx, next) != 0) {
+            LOGE("llama_decode failed during generation step %d", step);
+            break;
+        }
+    }
+
+    llama_sampler_free(smpl);
+    return env->NewStringUTF(out.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_dev_voicelauncher_agent_LlamaEngine_nativeFree(
+        JNIEnv * /* env */,
+        jobject /* thiz */,
+        jlong handlePtr) {
+    auto * h = reinterpret_cast<LlamaHandle *>(handlePtr);
+    if (!h) return;
+    {
+        std::lock_guard<std::mutex> lock(h->mu);
+        if (h->ctx) {
+            llama_free(h->ctx);
+            h->ctx = nullptr;
+        }
+        if (h->model) {
+            llama_model_free(h->model);
+            h->model = nullptr;
+        }
+    }
+    delete h;
+}
+
+}  // extern "C"

@@ -1,0 +1,281 @@
+package dev.voicelauncher.agent
+
+import android.content.Context
+import android.content.Intent
+import android.provider.Settings
+import android.util.Log
+import dev.voicelauncher.AppMatcher
+import dev.voicelauncher.LaunchableApp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.util.Locale
+
+data class AgentResult(
+    val success: Boolean,
+    val message: String,
+    val steps: Int,
+)
+
+class ScreenAgentController(
+    private val context: Context,
+    private val appMatcher: AppMatcher,
+    private val appsProvider: () -> List<LaunchableApp>,
+) {
+    fun findAgentModelFile(): File? {
+        val dirs = listOfNotNull(
+            File(context.filesDir, "models"),
+            context.getExternalFilesDir(null)?.let { File(it, "models") },
+        )
+        for (dir in dirs) {
+            val files = dir.listFiles() ?: continue
+            val match = files
+                .filter { it.isFile && it.name.endsWith(".gguf", ignoreCase = true) }
+                .filterNot {
+                    val low = it.name.lowercase(Locale.ROOT)
+                    low.contains("cohere") || low.contains("sensevoice") || low.contains("whisper")
+                }
+                .maxByOrNull { it.length() }
+            if (match != null) return match
+        }
+        return null
+    }
+
+    suspend fun runGoal(
+        goal: String,
+        onStatus: (String) -> Unit,
+    ): AgentResult = withContext(Dispatchers.IO) {
+        val service = ScreenAgentAccessibilityService.instance
+            ?: return@withContext AgentResult(false, "ユーザー補助サービスが未有効です", 0)
+
+        val modelFile = findAgentModelFile()
+            ?: return@withContext AgentResult(false, "LLMモデル(.gguf)が見つかりません", 0)
+
+        val logFile = File(context.filesDir, "agent.log")
+        fun logLine(msg: String) {
+            Log.i(TAG, msg)
+            runCatching { logFile.appendText("${System.currentTimeMillis()} $msg\n") }
+        }
+
+        logLine("=== START goal='$goal' model=${modelFile.name} ===")
+        onStatus("モデル読込中…")
+
+        val engine = try {
+            LlamaEngine(modelFile)
+        } catch (t: Throwable) {
+            logLine("Load failed: ${t.message}")
+            return@withContext AgentResult(false, "モデル読込失敗: ${t.message}", 0)
+        }
+
+        val history = mutableListOf<String>()
+        try {
+            for (step in 1..MAX_STEPS) {
+                if (!isActive) throw CancellationException()
+                val snap = service.captureSnapshot()
+                if (snap == null) {
+                    delay(400)
+                    continue
+                }
+
+                onStatus("考えています ($step/$MAX_STEPS)…")
+                val prompt = buildPrompt(goal, snap, history.takeLast(5))
+                val raw = engine.complete(prompt, grammar = ACTION_GRAMMAR, maxTokens = 96).trim()
+                logLine("step=$step app=${snap.packageName} raw=$raw")
+
+                val json = runCatching { JSONObject(raw) }.getOrNull()
+                if (json == null) {
+                    history.add("step$step: invalid_json")
+                    continue
+                }
+
+                val act = json.optString("act")
+                when (act) {
+                    "done" -> {
+                        val reason = json.optString("reason", "完了")
+                        logLine("=== DONE steps=$step reason=$reason ===")
+                        return@withContext AgentResult(true, reason, step)
+                    }
+                    "stop" -> {
+                        val reason = json.optString("reason", "中断")
+                        logLine("=== STOP steps=$step reason=$reason ===")
+                        return@withContext AgentResult(false, reason, step)
+                    }
+                    "open_settings" -> {
+                        val target = json.optString("target", "main")
+                        onStatus("設定を開いています…")
+                        val ok = openSettingsScreen(target)
+                        history.add("open_settings($target) -> $ok")
+                        delay(900)
+                    }
+                    "open_app" -> {
+                        val name = json.optString("text", "")
+                        onStatus("$name を起動中…")
+                        val ok = openAppByName(name)
+                        history.add("open_app($name) -> $ok")
+                        delay(1000)
+                    }
+                    "tap" -> {
+                        val id = json.optInt("id", -1)
+                        val el = snap.elements.firstOrNull { it.id == id }
+                        if (el == null) {
+                            history.add("tap($id) -> not_found")
+                            continue
+                        }
+                        if (isDestructiveLabel(el.label)) {
+                            logLine("=== SAFETY GUARD blocked tap($id '${el.label}') ===")
+                            return@withContext AgentResult(
+                                false,
+                                "安全ガード: 「${el.label}」の操作は手動で確認してください",
+                                step,
+                            )
+                        }
+                        onStatus("タップ: ${el.label.take(18)}")
+                        val ok = service.tapElement(el)
+                        history.add("tap($id '${el.label.take(24)}') -> $ok")
+                        delay(750)
+                    }
+                    "type" -> {
+                        val id = json.optInt("id", -1)
+                        val text = json.optString("text", "")
+                        val el = snap.elements.firstOrNull { it.id == id }
+                        if (el == null) {
+                            history.add("type($id) -> not_found")
+                            continue
+                        }
+                        onStatus("入力中…")
+                        val ok = service.typeIntoElement(el, text)
+                        history.add("type($id, '$text') -> $ok")
+                        delay(600)
+                    }
+                    "scroll" -> {
+                        val dir = json.optString("dir", "down")
+                        val down = dir != "up"
+                        onStatus(if (down) "下にスクロール…" else "上にスクロール…")
+                        val ok = service.scrollScreen(down)
+                        history.add("scroll($dir) -> $ok")
+                        delay(700)
+                    }
+                    "back" -> {
+                        onStatus("戻る…")
+                        val ok = service.goBack()
+                        history.add("back -> $ok")
+                        delay(600)
+                    }
+                    else -> {
+                        history.add("unknown($act)")
+                    }
+                }
+            }
+            logLine("=== MAX STEPS REACHED ===")
+            AgentResult(false, "ステップ上限($MAX_STEPS)に達しました", MAX_STEPS)
+        } finally {
+            engine.close()
+        }
+    }
+
+    private fun openSettingsScreen(target: String): Boolean {
+        val action = when (target.lowercase(Locale.ROOT)) {
+            "developer" -> Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS
+            "wifi" -> Settings.ACTION_WIFI_SETTINGS
+            "bluetooth" -> Settings.ACTION_BLUETOOTH_SETTINGS
+            "display" -> Settings.ACTION_DISPLAY_SETTINGS
+            "sound" -> Settings.ACTION_SOUND_SETTINGS
+            "battery" -> Intent.ACTION_POWER_USAGE_SUMMARY
+            "apps" -> Settings.ACTION_APPLICATION_SETTINGS
+            "accessibility" -> Settings.ACTION_ACCESSIBILITY_SETTINGS
+            else -> Settings.ACTION_SETTINGS
+        }
+        return runCatching {
+            val intent = Intent(action).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+            true
+        }.getOrElse {
+            runCatching {
+                context.startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                true
+            }.getOrDefault(false)
+        }
+    }
+
+    private fun openAppByName(name: String): Boolean {
+        if (name.isBlank()) return false
+        val apps = appsProvider()
+        val match = appMatcher.match(name, apps).app ?: return false
+        val launch = context.packageManager.getLaunchIntentForPackage(match.packageName) ?: return false
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching {
+            context.startActivity(launch)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun buildPrompt(
+        goal: String,
+        snap: ScreenSnapshot,
+        recentHistory: List<String>,
+    ): String {
+        val histText = if (recentHistory.isEmpty()) "(none)" else recentHistory.joinToString("\n")
+        return buildString {
+            append("<|im_start|>system\n")
+            append(SYSTEM_PROMPT)
+            append("<|im_end|>\n<|im_start|>user\n")
+            append("Goal: ").append(goal).append("\n")
+            append("Recent actions:\n").append(histText).append("\n")
+            append("Current screen:\n").append(snap.toCompactPrompt())
+            append("Output one JSON action.<|im_end|>\n<|im_start|>assistant\n")
+        }
+    }
+
+    private fun isDestructiveLabel(label: String): Boolean {
+        val low = label.lowercase(Locale.ROOT)
+        return DESTRUCTIVE_KEYWORDS.any { low.contains(it) }
+    }
+
+    companion object {
+        private const val TAG = "ScreenAgent"
+        private const val MAX_STEPS = 12
+
+        private val DESTRUCTIVE_KEYWORDS = listOf(
+            "購入", "支払", "決済", "注文を確定", "削除", "アンインストール", "初期化", "工場出荷",
+            "purchase", "checkout", "pay now", "place order", "uninstall", "factory reset", "erase all",
+        )
+
+        private const val SYSTEM_PROMPT = """You are an Android UI automation agent. Pick ONE next action in JSON to achieve the user's Goal.
+Available actions:
+- {"act":"open_settings","target":"developer"|"wifi"|"bluetooth"|"display"|"sound"|"battery"|"apps"|"accessibility"|"main"}
+- {"act":"open_app","text":"<app name>"}
+- {"act":"tap","id":<element id>}
+- {"act":"type","id":<element id>,"text":"<text>"}
+- {"act":"scroll","dir":"down"|"up"}
+- {"act":"back"}
+- {"act":"done","reason":"<short Japanese summary>"}
+- {"act":"stop","reason":"<short Japanese reason if impossible>"}
+
+Rules:
+1. For Android system settings (e.g. wireless debugging -> developer, Wi-Fi -> wifi, Bluetooth -> bluetooth), use open_settings directly first!
+2. If the target switch is already in the desired state ([ON] or [OFF]), immediately return {"act":"done","reason":"..."}.
+3. If the target item is not visible on a scrollable screen, use {"act":"scroll","dir":"down"}.
+4. If a confirmation dialog appears for the requested action (e.g. Allow/許可/OK), tap it, then return done on the next step if the goal is satisfied.
+5. Output ONLY valid JSON."""
+
+        // GBNF grammar guaranteeing strict single-object JSON action output.
+        private const val ACTION_GRAMMAR = """
+root   ::= open-settings | open-app | tap | type-act | scroll | back | done | stop
+open-settings ::= "{\"act\":\"open_settings\",\"target\":\"" target "\"}"
+target ::= "developer" | "wifi" | "bluetooth" | "display" | "sound" | "battery" | "apps" | "accessibility" | "main"
+open-app ::= "{\"act\":\"open_app\",\"text\":" string "}"
+tap    ::= "{\"act\":\"tap\",\"id\":" int "}"
+type-act ::= "{\"act\":\"type\",\"id\":" int ",\"text\":" string "}"
+scroll ::= "{\"act\":\"scroll\",\"dir\":\"" ("down" | "up") "\"}"
+back   ::= "{\"act\":\"back\"}"
+done   ::= "{\"act\":\"done\",\"reason\":" string "}"
+stop   ::= "{\"act\":\"stop\",\"reason\":" string "}"
+int    ::= [1-9] [0-9]?
+string ::= "\"" ([^"\\] | "\\" ["\\/bfnrt])* "\""
+"""
+    }
+}

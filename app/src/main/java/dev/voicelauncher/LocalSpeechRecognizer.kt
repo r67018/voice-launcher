@@ -591,6 +591,191 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         }
     }.flowOn(Dispatchers.Default)
 
+    /**
+     * Captures a single unconstrained free-form voice prompt (up to 12s, 700ms end-of-speech pause)
+     * using GTCRN + Silero VAD + Cohere unconstrained decoding for the LLM screen agent.
+     */
+    fun listenFreeform(
+        onAudioBands: (FloatArray) -> Unit = {},
+    ): Flow<String> = flow {
+        val activeEngine = requireNotNull(engine) { "TranscribeEngine not prepared" }
+        val activeVad = requireNotNull(vad) { "VAD not prepared" }
+        synchronized(vadLock) {
+            activeVad.reset()
+        }
+
+        val minBuf = AudioRecord.getMinBufferSize(
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        val bufferSize = maxOf(minBuf, WINDOW_SIZE * 4)
+        val audioRecord = AudioRecord(
+            MediaRecorder.AudioSource.MIC,
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            bufferSize,
+        )
+
+        val shortBuffer = ShortArray(WINDOW_SIZE)
+        val floatBuffer = FloatArray(WINDOW_SIZE)
+        val hpfBuffer = FloatArray(WINDOW_SIZE)
+        val bandMags = FloatArray(BAND_FREQS.size)
+        val bandLevels = FloatArray(BAND_FREQS.size)
+        val maxSamples = SAMPLE_RATE * 12
+        val captured = FloatArray(maxSamples)
+        var capturedLen = 0
+        val preRing = FloatArray(PRE_ROLL_SAMPLES)
+        var preWrite = 0
+        var preFilled = 0
+
+        var noiseFloor = 0.0025f
+        var smoothVadGain = 1.0f
+        var hpfPrevX = 0f
+        var hpfPrevY = 0f
+        var started = false
+        var silentSamples = 0
+        val endSilenceSamples = (SAMPLE_RATE * 0.70f).toInt()
+
+        synchronized(denoiserLock) {
+            denoiser?.reset()
+        }
+        audioRecord.startRecording()
+        try {
+            while (currentCoroutineContext().isActive) {
+                val read = audioRecord.read(shortBuffer, 0, WINDOW_SIZE)
+                if (read <= 0) continue
+
+                var sumSq = 0.0
+                for (i in 0 until read) {
+                    val v = shortBuffer[i] / 32768.0f
+                    floatBuffer[i] = v
+                    val y = 0.9695f * (hpfPrevY + v - hpfPrevX)
+                    hpfPrevX = v
+                    hpfPrevY = y
+                    hpfBuffer[i] = y
+                    sumSq += (y * y).toDouble()
+                }
+
+                val rms = kotlin.math.sqrt(sumSq / read).toFloat()
+                noiseFloor = if (rms < noiseFloor) {
+                    noiseFloor * 0.90f + rms * 0.10f
+                } else if (rms < noiseFloor * 1.6f) {
+                    noiseFloor * 0.985f + rms * 0.015f
+                } else {
+                    noiseFloor
+                }.coerceIn(0.0006f, 0.015f)
+
+                val vadGate = maxOf(noiseFloor * 1.35f, 0.0007f)
+                val targetVadGain = if (rms <= vadGate) {
+                    1.0f
+                } else {
+                    val g = (0.08f / rms).coerceIn(1.0f, 16.0f)
+                    val ramp = (((rms / vadGate) - 1.0f) * 2.5f).coerceIn(0f, 1f)
+                    1.0f + (g - 1.0f) * ramp
+                }
+                smoothVadGain = if (targetVadGain > smoothVadGain) {
+                    smoothVadGain * 0.45f + targetVadGain * 0.55f
+                } else {
+                    smoothVadGain * 0.55f + targetVadGain * 0.45f
+                }
+                val boostedVad = if (smoothVadGain > 1.02f) {
+                    FloatArray(read) { i -> (hpfBuffer[i] * smoothVadGain).coerceIn(-0.98f, 0.98f) }
+                } else {
+                    hpfBuffer.copyOf(read)
+                }
+
+                val vadInput = synchronized(denoiserLock) {
+                    val d = denoiser
+                    if (d != null) {
+                        val out = d.run(boostedVad, SAMPLE_RATE).samples
+                        if (out.size == read) out else boostedVad
+                    } else {
+                        boostedVad
+                    }
+                }
+
+                var denSumSq = 0.0
+                for (i in 0 until read) {
+                    val s = vadInput[i]
+                    denSumSq += (s * s).toDouble()
+                }
+                val denRms = kotlin.math.sqrt(denSumSq / read).toFloat()
+                val level = ((denRms / 0.10f).coerceIn(0f, 1f))
+                for (b in bandLevels.indices) {
+                    bandLevels[b] = bandLevels[b] * 0.55f + level * 0.45f
+                }
+                onAudioBands(bandLevels.copyOf())
+
+                val isSpeechNow = synchronized(vadLock) {
+                    activeVad.acceptWaveform(vadInput)
+                    while (!activeVad.empty()) {
+                        activeVad.pop()
+                    }
+                    activeVad.isSpeechDetected()
+                }
+
+                if (!started) {
+                    if (isSpeechNow) {
+                        started = true
+                        silentSamples = 0
+                        // Copy pre-roll
+                        val startIdx = if (preFilled < PRE_ROLL_SAMPLES) 0 else preWrite
+                        for (k in 0 until preFilled) {
+                            captured[capturedLen++] = preRing[(startIdx + k) % PRE_ROLL_SAMPLES]
+                        }
+                        val n = minOf(read, maxSamples - capturedLen)
+                        floatBuffer.copyInto(captured, destinationOffset = capturedLen, endIndex = n)
+                        capturedLen += n
+                    } else {
+                        for (i in 0 until read) {
+                            preRing[preWrite] = floatBuffer[i]
+                            preWrite = (preWrite + 1) % PRE_ROLL_SAMPLES
+                            if (preFilled < PRE_ROLL_SAMPLES) preFilled++
+                        }
+                    }
+                } else {
+                    val n = minOf(read, maxSamples - capturedLen)
+                    if (n > 0) {
+                        floatBuffer.copyInto(captured, destinationOffset = capturedLen, endIndex = n)
+                        capturedLen += n
+                    }
+                    if (isSpeechNow) {
+                        silentSamples = 0
+                    } else {
+                        silentSamples += read
+                    }
+                    if (silentSamples >= endSilenceSamples || capturedLen >= maxSamples) {
+                        val padded = FloatArray(PAD_SAMPLES + capturedLen + PAD_SAMPLES)
+                        captured.copyInto(padded, destinationOffset = PAD_SAMPLES, endIndex = capturedLen)
+                        val gain = normalizeQuietSpeech(padded, PAD_SAMPLES, capturedLen, noiseFloor)
+                        val t0 = System.currentTimeMillis()
+                        val text = activeEngine.transcribeUnconstrained(padded, language = language).trim()
+                        val elapsed = System.currentTimeMillis() - t0
+                        lastModelTouchMs = System.currentTimeMillis()
+                        Log.d(TAG, "Cohere2Nano-Freeform (${elapsed}ms, gain=${"%.1f".format(gain)}x, ${capturedLen} samples): '$text'")
+                        runCatching { logFile.appendText("${System.currentTimeMillis()} Cohere2Nano-Freeform (${elapsed}ms): '$text'\n") }
+                        if (text.isNotEmpty()) {
+                            emit(text)
+                            break
+                        } else {
+                            // Empty decode -> reset and keep listening
+                            started = false
+                            capturedLen = 0
+                            silentSamples = 0
+                            preWrite = 0
+                            preFilled = 0
+                        }
+                    }
+                }
+            }
+        } finally {
+            runCatching { audioRecord.stop() }
+            audioRecord.release()
+        }
+    }.flowOn(Dispatchers.Default)
+
     private fun normalizeQuietSpeech(
         padded: FloatArray,
         speechOffset: Int,
