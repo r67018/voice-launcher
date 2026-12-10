@@ -61,6 +61,7 @@ class AppDrawerView(
             dividerHeight = 0
             clipToPadding = false
             isVerticalScrollBarEnabled = false
+            isHapticFeedbackEnabled = false
             setPadding(0, (56 * density).toInt(), 0, (48 * density).toInt())
             adapter = this@AppDrawerView.adapter
             setOnItemClickListener { _, _, position, _ ->

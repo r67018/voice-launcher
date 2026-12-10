@@ -16,7 +16,11 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -288,7 +292,45 @@ class MainActivity : ComponentActivity() {
         renderPinnedApps()
     }
 
+    private fun playHeavyThudHaptic() {
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(VibratorManager::class.java)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Vibrator::class.java)
+            } ?: return
+
+            if (!vibrator.hasVibrator()) return
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val thudSupported = vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_THUD)
+                val lowTickSupported = vibrator.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
+                if (thudSupported && lowTickSupported) {
+                    val effect = VibrationEffect.startComposition()
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.55f)
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 1.0f, 10)
+                        .compose()
+                    vibrator.vibrate(effect)
+                    return
+                } else if (thudSupported) {
+                    val effect = VibrationEffect.startComposition()
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 1.0f)
+                        .compose()
+                    vibrator.vibrate(effect)
+                    return
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                vibrator.vibrate(VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK))
+            } else {
+                vibrator.vibrate(VibrationEffect.createOneShot(32L, 220))
+            }
+        }
+    }
+
     private fun showPinMenu(app: LaunchableApp, touchRawX: Float, touchRawY: Float) {
+        playHeavyThudHaptic()
         val density = resources.displayMetrics.density
         val pinned = isAppPinned(app.packageName)
         lateinit var popup: PopupWindow
@@ -421,7 +463,10 @@ class MainActivity : ComponentActivity() {
         val margin = (16 * density).toInt()
         val topSafe = (48 * density).toInt()
         val bottomSafe = (24 * density).toInt()
-        val gap = (18 * density).toInt()
+        // HCI thumb-pad radius (~7mm ≈ 44dp) + 4dp visual clearance above finger center,
+        // and ~56dp below when flipped near the top edge (to clear the finger body extending downward).
+        val gapAbove = (48 * density).toInt()
+        val gapBelow = (56 * density).toInt()
 
         card.measure(
             View.MeasureSpec.makeMeasureSpec((screenW - margin * 2).coerceAtLeast(1), View.MeasureSpec.AT_MOST),
@@ -433,8 +478,8 @@ class MainActivity : ComponentActivity() {
         val anchorX = if (touchRawX > 0f) touchRawX.toInt() else screenW / 2
         val anchorY = if (touchRawY > 0f) touchRawY.toInt() else screenH / 2
         val targetX = (anchorX - cardW / 2).coerceIn(margin, (screenW - cardW - margin).coerceAtLeast(margin))
-        val aboveY = anchorY - cardH - gap
-        val belowY = anchorY + gap * 2
+        val aboveY = anchorY - cardH - gapAbove
+        val belowY = anchorY + gapBelow
         val targetY = if (aboveY >= topSafe) {
             aboveY
         } else {
@@ -516,6 +561,7 @@ class MainActivity : ComponentActivity() {
                 )
                 var touchRawX = 0f
                 var touchRawY = 0f
+                isHapticFeedbackEnabled = false
                 setOnTouchListener { _, event ->
                     if (event.actionMasked == MotionEvent.ACTION_DOWN || event.actionMasked == MotionEvent.ACTION_MOVE) {
                         touchRawX = event.rawX
