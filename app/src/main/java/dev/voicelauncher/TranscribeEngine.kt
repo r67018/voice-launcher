@@ -23,12 +23,13 @@ class TranscribeEngine(private val modelPath: String, nThreads: Int = 4) : Close
     }
 
     @Synchronized
-    fun transcribe(pcm: FloatArray, language: String? = null): Pair<String, Float> {
+    fun transcribe(pcm: FloatArray, language: String? = null): Triple<String, Float, Float> {
         val h = handle
-        if (h == 0L || pcm.isEmpty()) return "" to -100f
+        if (h == 0L || pcm.isEmpty()) return Triple("", -100f, 0f)
         val text = nativeTranscribe(h, pcm, language).trim()
         val avgLogProb = nativeLastAvgLogProb(h)
-        return text to avgLogProb
+        val beamMargin = nativeLastBeamMargin(h)
+        return Triple(text, avgLogProb, beamMargin)
     }
 
     @Synchronized
@@ -59,6 +60,7 @@ class TranscribeEngine(private val modelPath: String, nThreads: Int = 4) : Close
     private external fun nativeSetCandidates(handle: Long, candidates: Array<String>?): Int
     private external fun nativeTranscribe(handle: Long, pcm: FloatArray, language: String?): String
     private external fun nativeLastAvgLogProb(handle: Long): Float
+    private external fun nativeLastBeamMargin(handle: Long): Float
     private external fun nativeClose(handle: Long)
 
     companion object {

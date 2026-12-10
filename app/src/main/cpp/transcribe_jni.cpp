@@ -15,6 +15,7 @@ TRANSCRIBE_API int transcribe_cohere_v2_set_candidates(struct transcribe_session
                                                        const char * const *        candidates,
                                                        int                         n_candidates);
 TRANSCRIBE_API float transcribe_cohere_v2_last_avg_logp(const struct transcribe_session * session);
+TRANSCRIBE_API float transcribe_cohere_v2_last_beam_margin(const struct transcribe_session * session);
 TRANSCRIBE_API int transcribe_sensevoice_set_candidates(struct transcribe_session * session,
                                                         const char * const *        candidates,
                                                         int                         n_candidates);
@@ -221,6 +222,16 @@ Java_dev_voicelauncher_TranscribeEngine_nativeLastAvgLogProb(
     return is_sensevoice(session)
         ? transcribe_sensevoice_last_avg_logp(session)
         : transcribe_cohere_v2_last_avg_logp(session);
+}
+
+JNIEXPORT jfloat JNICALL
+Java_dev_voicelauncher_TranscribeEngine_nativeLastBeamMargin(
+        JNIEnv * /*env*/,
+        jobject /*thiz*/,
+        jlong handle) {
+    auto * session = reinterpret_cast<struct transcribe_session *>(handle);
+    if (!session || is_sensevoice(session)) return 0.0f;
+    return transcribe_cohere_v2_last_beam_margin(session);
 }
 
 JNIEXPORT void JNICALL

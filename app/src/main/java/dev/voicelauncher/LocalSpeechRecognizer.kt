@@ -27,6 +27,7 @@ data class SpeechResult(
     val avgLogProb: Float,
     val samples: FloatArray? = null,
     val speechDurMs: Double = 0.0,
+    val beamMargin: Float = 0f,
 )
 
 class LocalSpeechRecognizer(context: Context) : Closeable {
@@ -252,15 +253,15 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     segSamples.copyInto(padded, destinationOffset = PAD_SAMPLES + preRoll.size)
                     val gain = normalizeQuietSpeech(padded, PAD_SAMPLES + preRoll.size, segSamples.size)
                     val lang = language
-                    val (text, avgLogProb) = activeEngine.transcribe(padded, language = lang)
+                    val (text, avgLogProb, beamMargin) = activeEngine.transcribe(padded, language = lang)
                     lastModelTouchMs = System.currentTimeMillis()
                     val elapsed = lastModelTouchMs - t0
                     val gainTag = if (gain > 1.05f) ", gain=${"%.1f".format(gain)}x" else ""
-                    val msg = "Cohere2Nano-FastTrie (${elapsed}ms, lang=${lang ?: "auto"}, logp=${"%.2f".format(avgLogProb)}$gainTag, ${segSamples.size}+pre${preRoll.size} samples): '$text'"
+                    val msg = "Cohere2Nano-FastTrie (${elapsed}ms, lang=${lang ?: "auto"}, logp=${"%.2f".format(avgLogProb)}, mgn=${"%.2f".format(beamMargin)}$gainTag, ${segSamples.size}+pre${preRoll.size} samples): '$text'"
                     Log.d(TAG, msg)
                     runCatching { logFile.appendText("${System.currentTimeMillis()} $msg\n") }
                     if (text.isNotEmpty()) {
-                        emit(SpeechResult(text, avgLogProb, padded, segDurMs))
+                        emit(SpeechResult(text, avgLogProb, padded, segDurMs, beamMargin))
                     }
                 }
             }

@@ -24,6 +24,13 @@ data class FallbackClassification(
 class AppMatcher(private val context: Context) : Closeable {
     private val prefs = context.getSharedPreferences("voice_launcher_prefs", Context.MODE_PRIVATE)
     private val phoneticMatcher = PhoneticMatcher(context)
+    private val kanaGenerator = PhoneticKanaGenerator(context)
+
+    fun expandAppsWithKana(apps: List<LaunchableApp>): List<LaunchableApp> {
+        return runCatching { kanaGenerator.expandApps(apps, phoneticMatcher) }
+            .onFailure { Log.e(TAG, "PhoneticKanaGenerator failed", it) }
+            .getOrDefault(apps)
+    }
 
     fun rememberChoice(matchedKey: String, candidates: List<LaunchableApp>, packageName: String) {
         val keys = mutableSetOf<String>()

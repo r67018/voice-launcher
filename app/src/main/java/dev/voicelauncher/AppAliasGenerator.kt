@@ -64,6 +64,19 @@ object AppAliasGenerator {
                 if (noSep.length >= 3 && noSep != label && claimed.add(noSep.lowercase(Locale.ROOT))) {
                     aliases.add(noSep)
                 }
+                // Word/CAPS -> Initial+CAPS (e.g. "Fate/GO" -> "FGO")
+                val slashParts = label.split('/')
+                if (slashParts.size == 2 &&
+                    slashParts[0].length >= 2 &&
+                    slashParts[0][0].isLetter() &&
+                    slashParts[1].length in 2..4 &&
+                    slashParts[1].all { it in 'A'..'Z' }
+                ) {
+                    val abbr = slashParts[0][0].uppercaseChar() + slashParts[1]
+                    if (claimed.add(abbr.lowercase(Locale.ROOT))) {
+                        aliases.add(abbr)
+                    }
+                }
             }
 
             result[pkg] = aliases

@@ -512,12 +512,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun loadExpandedApps(): List<LaunchableApp> {
+        val raw = AppCatalog.load(this@MainActivity, appMatcher.getLearnedAliases())
+        return appMatcher.expandAppsWithKana(raw)
+    }
+
     private fun appSignature(apps: List<LaunchableApp>): Set<String> =
         apps.map { "${it.packageName}:${it.label}:${it.aliases.size}" }.toSet()
 
     private fun refreshAppsInBackground() {
         lifecycleScope.launch(Dispatchers.Default) {
-            val refreshed = AppCatalog.load(this@MainActivity, appMatcher.getLearnedAliases())
+            val refreshed = loadExpandedApps()
             installedApps = refreshed
             if (modelsReady) {
                 val sig = appSignature(refreshed)
@@ -636,7 +641,8 @@ class MainActivity : ComponentActivity() {
                 updateStatus("Loading Cohere Transcribe 2 Nano...")
                 withContext(Dispatchers.Default) {
                     speechRecognizer.prepare()
-                    val snapshot = installedApps
+                    val snapshot = appMatcher.expandAppsWithKana(installedApps)
+                    installedApps = snapshot
                     lastAppSignature = appSignature(snapshot)
                     val candidates = snapshot.flatMap { listOf(it.label) + it.aliases }.distinct()
                     speechRecognizer.setCandidates(candidates)
@@ -736,9 +742,12 @@ class MainActivity : ComponentActivity() {
             !(result.avgLogProb >= -0.70f && durMs >= 200.0)
         val tooLongGreyZone = durMs > 0.0 && result.avgLogProb < DUR_UPPER_GREY_ZONE_LOG_PROB && durPerUnit > MAX_DUR_MS_PER_UNIT
         val durGuardFailed = tooShort || tooLongGreyZone
-        if (result.avgLogProb < MIN_TRIE_LOG_PROB || durGuardFailed) {
+        val lowMarginGuard = result.avgLogProb < LOW_MARGIN_LOG_PROB && result.beamMargin < LOW_MARGIN_THRESHOLD
+        if (result.avgLogProb < MIN_TRIE_LOG_PROB || durGuardFailed || lowMarginGuard) {
             if (durGuardFailed && result.avgLogProb >= MIN_TRIE_LOG_PROB) {
                 Log.d(TAG, "Dur/Len guard rejected '$spoken' (dur=${durMs.toInt()}ms, d/w=${"%.0f".format(durPerUnit)}, logp=${"%.2f".format(result.avgLogProb)})")
+            } else if (lowMarginGuard && result.avgLogProb >= MIN_TRIE_LOG_PROB) {
+                Log.d(TAG, "Low-margin guard rejected '$spoken' (logp=${"%.2f".format(result.avgLogProb)}, mgn=${"%.2f".format(result.beamMargin)})")
             }
             val pcm = result.samples
             if (pcm != null) {
@@ -753,10 +762,10 @@ class MainActivity : ComponentActivity() {
                     val rememberedDirect = appMatcher.resolveRemembered(normFree, installedApps)
                     if (rememberedDirect != null) {
                         Log.d(TAG, "Unconstrained resolved by remembered choice '$freeText' -> ${rememberedDirect.label}")
+                        launchApp(rememberedDirect.packageName)
                         hideCandidatePicker()
                         updateStatus("Opening ${rememberedDirect.label}")
                         stopListening()
-                        launchApp(rememberedDirect.packageName)
                         return
                     }
                     val substringMatches = installedApps.filter { app ->
@@ -765,28 +774,28 @@ class MainActivity : ComponentActivity() {
                     }
                     if (substringMatches.size == 1) {
                         val single = substringMatches.first()
+                        launchApp(single.packageName)
                         appMatcher.learnAlias(freeText, single.packageName, installedApps)
                         hideCandidatePicker()
                         updateStatus("Opening ${single.label}")
                         stopListening()
                         lifecycleScope.launch(Dispatchers.Default) {
-                            val updated = AppCatalog.load(this@MainActivity, appMatcher.getLearnedAliases())
+                            val updated = loadExpandedApps()
                             installedApps = updated
                             lastAppSignature = appSignature(updated)
                             val candidates = updated.flatMap { listOf(it.label) + it.aliases }.distinct()
                             speechRecognizer.setCandidates(candidates)
                             runCatching { appMatcher.prepare(updated) }
                         }
-                        launchApp(single.packageName)
                         return
                     } else if (substringMatches.size >= 2) {
                         val rememberedSub = appMatcher.resolveRemembered(normFree, substringMatches)
                         if (rememberedSub != null) {
                             Log.d(TAG, "Substring match resolved by remembered choice '$freeText' -> ${rememberedSub.label}")
+                            launchApp(rememberedSub.packageName)
                             hideCandidatePicker()
                             updateStatus("Opening ${rememberedSub.label}")
                             stopListening()
-                            launchApp(rememberedSub.packageName)
                             return
                         }
                         showCandidatePicker(freeText, normFree, substringMatches.take(MAX_PICKER_CANDIDATES))
@@ -809,10 +818,10 @@ class MainActivity : ComponentActivity() {
                             val rememberedIpa = appMatcher.resolveRemembered(normFree, merged)
                             if (rememberedIpa != null) {
                                 Log.d(TAG, "IPA suffix guard resolved by remembered choice '$freeText' -> ${rememberedIpa.label}")
+                                launchApp(rememberedIpa.packageName)
                                 hideCandidatePicker()
                                 updateStatus("Opening ${rememberedIpa.label}")
                                 stopListening()
-                                launchApp(rememberedIpa.packageName)
                                 return
                             }
                             Log.d(TAG, "Suffix guard on IPA '$freeText' -> ${autoTarget.label} vs ${ipaSuperApps.map { it.label }}")
@@ -820,22 +829,52 @@ class MainActivity : ComponentActivity() {
                             stopListening()
                             return
                         }
+                        launchApp(autoTarget.packageName)
                         appMatcher.learnAlias(freeText, autoTarget.packageName, installedApps)
                         hideCandidatePicker()
                         updateStatus("Opening ${autoTarget.label}")
                         stopListening()
                         lifecycleScope.launch(Dispatchers.Default) {
-                            val updated = AppCatalog.load(this@MainActivity, appMatcher.getLearnedAliases())
+                            val updated = loadExpandedApps()
                             installedApps = updated
                             lastAppSignature = appSignature(updated)
                             val candidates = updated.flatMap { listOf(it.label) + it.aliases }.distinct()
                             speechRecognizer.setCandidates(candidates)
                             runCatching { appMatcher.prepare(updated) }
                         }
-                        launchApp(autoTarget.packageName)
                         return
                     }
-                    showLearnAliasPicker(freeText, classified.candidates.take(MAX_PICKER_CANDIDATES))
+                    val trieApp = withContext(Dispatchers.Default) {
+                        appMatcher.match(spoken, installedApps).app
+                    }
+                    val trieInIpaTop = trieApp != null &&
+                        classified.candidates.any { it.packageName == trieApp.packageName }
+                    val trieStrongMargin = trieApp != null &&
+                        result.beamMargin >= FUSION_STRONG_MARGIN &&
+                        result.avgLogProb >= FUSION_MIN_LOG_PROB
+                    if (trieApp != null && !durGuardFailed && !lowMarginGuard && (trieInIpaTop || trieStrongMargin)) {
+                        val superApps = findSuffixSuperstringApps(spoken, trieApp, installedApps)
+                        if (superApps.isEmpty()) {
+                            Log.d(
+                                TAG,
+                                "Trie-Phonetic fusion auto-launched ${trieApp.label} " +
+                                    "(inTop=$trieInIpaTop, logp=${"%.2f".format(result.avgLogProb)}, mgn=${"%.2f".format(result.beamMargin)})",
+                            )
+                            launchApp(trieApp.packageName)
+                            hideCandidatePicker()
+                            updateStatus("Opening ${trieApp.label}")
+                            stopListening()
+                            return
+                        }
+                    }
+                    val pickerCandidates = if (trieApp != null && !durGuardFailed && result.avgLogProb >= FUSION_MIN_LOG_PROB) {
+                        (classified.candidates.take(MAX_PICKER_CANDIDATES - 1) + listOf(trieApp) + classified.candidates)
+                            .distinctBy { it.packageName }
+                            .take(MAX_PICKER_CANDIDATES)
+                    } else {
+                        classified.candidates.take(MAX_PICKER_CANDIDATES)
+                    }
+                    showLearnAliasPicker(freeText, pickerCandidates)
                     stopListening()
                     return
                 }
@@ -983,7 +1022,7 @@ class MainActivity : ComponentActivity() {
                         hideCandidatePicker()
                         updateStatus("Opening ${app.label}")
                         lifecycleScope.launch(Dispatchers.Default) {
-                            val updated = AppCatalog.load(this@MainActivity, appMatcher.getLearnedAliases())
+                            val updated = loadExpandedApps()
                             installedApps = updated
                             lastAppSignature = appSignature(updated)
                             val candidates = updated.flatMap { listOf(it.label) + it.aliases }.distinct()
@@ -1052,7 +1091,7 @@ class MainActivity : ComponentActivity() {
                     hideCandidatePicker()
                     updateStatus("Opening ${app.label}")
                     lifecycleScope.launch(Dispatchers.Default) {
-                        val updated = AppCatalog.load(this@MainActivity, appMatcher.getLearnedAliases())
+                        val updated = loadExpandedApps()
                         installedApps = updated
                         lastAppSignature = appSignature(updated)
                         val cands = updated.flatMap { listOf(it.label) + it.aliases }.distinct()
@@ -1117,7 +1156,11 @@ class MainActivity : ComponentActivity() {
         private const val TAG = "VoiceLauncher"
         private const val PREFS_PINNED = "voice_launcher_pinned"
         private const val KEY_PINNED = "pinned_packages"
-        private const val MIN_TRIE_LOG_PROB = -1.65f
+        private const val MIN_TRIE_LOG_PROB = -1.50f
+        private const val LOW_MARGIN_LOG_PROB = -1.05f
+        private const val LOW_MARGIN_THRESHOLD = 0.20f
+        private const val FUSION_STRONG_MARGIN = 1.00f
+        private const val FUSION_MIN_LOG_PROB = -2.50f
         private const val DUR_UPPER_GREY_ZONE_LOG_PROB = -0.80f
         private const val MIN_DUR_MS_PER_UNIT = 70.0
         private const val MAX_DUR_MS_PER_UNIT = 180.0
