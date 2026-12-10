@@ -342,26 +342,50 @@ class MainActivity : ComponentActivity() {
         val selectableBg = TypedValue().also { tv ->
             theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true)
         }.resourceId
+        val itemColor = Color.argb(240, 255, 255, 255)
+        val menuIconSize = (20 * density).toInt()
 
-        val favButton = TextView(this).apply {
-            text = if (pinned) "★  お気に入りから外す" else "☆  お気に入りに追加"
-            setTextColor(Color.argb(240, 255, 255, 255))
-            textSize = 16f
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(
-                (8 * density).toInt(),
-                (14 * density).toInt(),
-                (8 * density).toInt(),
-                (14 * density).toInt(),
-            )
-            if (selectableBg != 0) setBackgroundResource(selectableBg)
-            setOnClickListener {
-                togglePinApp(app.packageName)
-                dialog.dismiss()
+        fun createMenuRow(iconRes: Int, label: String, onClick: () -> Unit): LinearLayout {
+            return LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(
+                    (8 * density).toInt(),
+                    (14 * density).toInt(),
+                    (8 * density).toInt(),
+                    (14 * density).toInt(),
+                )
+                if (selectableBg != 0) setBackgroundResource(selectableBg)
+                val iv = ImageView(this@MainActivity).apply {
+                    setImageResource(iconRes)
+                    setColorFilter(itemColor)
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }
+                val tv = TextView(this@MainActivity).apply {
+                    text = label
+                    setTextColor(itemColor)
+                    textSize = 16f
+                }
+                addView(
+                    iv,
+                    LinearLayout.LayoutParams(menuIconSize, menuIconSize).apply {
+                        rightMargin = (14 * density).toInt()
+                    },
+                )
+                addView(tv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                setOnClickListener { onClick() }
             }
         }
+
+        val favRow = createMenuRow(
+            iconRes = if (pinned) R.drawable.ic_star else R.drawable.ic_star_border,
+            label = if (pinned) "お気に入りから外す" else "お気に入りに追加",
+        ) {
+            togglePinApp(app.packageName)
+            dialog.dismiss()
+        }
         card.addView(
-            favButton,
+            favRow,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -375,26 +399,16 @@ class MainActivity : ComponentActivity() {
         }.getOrDefault(false)
 
         if (canUninstall) {
-            val uninstallButton = TextView(this).apply {
-                text = "🗑  アンインストール"
-                setTextColor(Color.rgb(255, 110, 110))
-                textSize = 16f
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(
-                    (8 * density).toInt(),
-                    (14 * density).toInt(),
-                    (8 * density).toInt(),
-                    (14 * density).toInt(),
-                )
-                if (selectableBg != 0) setBackgroundResource(selectableBg)
-                setOnClickListener {
-                    dialog.dismiss()
-                    val uninstallIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.packageName}"))
-                    startActivity(uninstallIntent)
-                }
+            val uninstallRow = createMenuRow(
+                iconRes = R.drawable.ic_delete_outline,
+                label = "アンインストール",
+            ) {
+                dialog.dismiss()
+                val uninstallIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.packageName}"))
+                startActivity(uninstallIntent)
             }
             card.addView(
-                uninstallButton,
+                uninstallRow,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT,
