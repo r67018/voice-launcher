@@ -412,9 +412,29 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
     }
 
     fun tapElement(el: ScreenElement): Boolean {
+        val root = rootInActiveWindow
+        if (root != null) {
+            val target = findClickableNodeAtBounds(root, el.bounds)
+            if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                return true
+            }
+        }
         val cx = el.bounds.exactCenterX()
         val cy = el.bounds.exactCenterY()
         return dispatchTap(cx, cy)
+    }
+
+    private fun findClickableNodeAtBounds(node: AccessibilityNodeInfo, target: Rect): AccessibilityNodeInfo? {
+        if (!node.isVisibleToUser) return null
+        val r = Rect()
+        node.getBoundsInScreen(r)
+        if (r == target && (node.isClickable || node.isCheckable)) return node
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            val found = findClickableNodeAtBounds(c, target)
+            if (found != null) return found
+        }
+        return null
     }
 
     fun typeIntoElement(el: ScreenElement, text: String): Boolean {

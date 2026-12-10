@@ -119,7 +119,8 @@ class ScreenAgentController(
                 val prompt = buildPrompt(modelFile.name, goal, snap, history.takeLast(5))
                 val raw = engine.complete(prompt, grammar = ACTION_GRAMMAR, maxTokens = 96).trim()
                 if (!isActive) throw CancellationException()
-                logLine("step=$step app=${snap.packageName} raw=$raw")
+                val elSummary = snap.elements.take(18).joinToString(", ") { "${it.id}:${it.role}:${it.label.take(16)}" }
+                logLine("step=$step app=${snap.packageName} raw=$raw els=[$elSummary]")
 
                 val json = runCatching { JSONObject(raw) }.getOrNull()
                 if (json == null) {
