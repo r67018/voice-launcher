@@ -6,6 +6,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
@@ -14,6 +15,7 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Bundle
 import android.text.Editable
 import android.text.TextUtils
@@ -365,6 +367,40 @@ class MainActivity : ComponentActivity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ),
         )
+
+        val canUninstall = runCatching {
+            val appInfo = packageManager.getApplicationInfo(app.packageName, 0)
+            (appInfo.flags and ApplicationInfo.FLAG_SYSTEM) == 0 ||
+                (appInfo.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+        }.getOrDefault(false)
+
+        if (canUninstall) {
+            val uninstallButton = TextView(this).apply {
+                text = "🗑  アンインストール"
+                setTextColor(Color.rgb(255, 110, 110))
+                textSize = 16f
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(
+                    (8 * density).toInt(),
+                    (14 * density).toInt(),
+                    (8 * density).toInt(),
+                    (14 * density).toInt(),
+                )
+                if (selectableBg != 0) setBackgroundResource(selectableBg)
+                setOnClickListener {
+                    dialog.dismiss()
+                    val uninstallIntent = Intent(Intent.ACTION_DELETE, Uri.parse("package:${app.packageName}"))
+                    startActivity(uninstallIntent)
+                }
+            }
+            card.addView(
+                uninstallButton,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
 
         dialog.setContentView(card)
         dialog.show()
