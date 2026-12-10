@@ -884,8 +884,9 @@ class MainActivity : ComponentActivity() {
         var weight = 0.0
         for (tok in cleaned.split(Regex("[\\s・\\-_/]+"))) {
             if (tok.isEmpty()) continue
-            if (tok.length <= 2 && tok.all { it in 'A'..'Z' }) {
-                weight += tok.length * 2.0
+            val bare = tok.replace(".", "")
+            if (bare.length in 1..4 && bare.all { it in 'A'..'Z' }) {
+                weight += bare.length * 2.0
             } else {
                 val norm = AppCatalog.normalize(tok)
                 for (ch in norm) {
