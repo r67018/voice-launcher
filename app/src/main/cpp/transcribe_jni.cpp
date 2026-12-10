@@ -2,6 +2,7 @@
 #include <android/log.h>
 #include <fcntl.h>
 #include <sched.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <cstdio>
@@ -83,6 +84,7 @@ static void pin_to_perf_cores() {
     if (perf_count >= 2) {
         sched_setaffinity(0, sizeof(mask), &mask);
     }
+    setpriority(PRIO_PROCESS, 0, -8);
 }
 
 extern "C" {
@@ -92,12 +94,22 @@ Java_dev_voicelauncher_TranscribeEngine_nativeOpen(
         JNIEnv * env,
         jobject /*thiz*/,
         jstring jModelPath,
-        jint nThreads) {
+        jint nThreads,
+        jstring jNativeLibDir) {
     if (!g_log_installed) {
         transcribe_log_set(android_log_cb, nullptr);
         g_log_installed = true;
     }
     pin_to_perf_cores();
+
+    if (jNativeLibDir != nullptr) {
+        const char * libDir = env->GetStringUTFChars(jNativeLibDir, nullptr);
+        if (libDir != nullptr) {
+            transcribe_status bSt = transcribe_init_backends(libDir);
+            LOGI("transcribe_init_backends(%s) -> %d (%s)", libDir, bSt, transcribe_status_string(bSt));
+            env->ReleaseStringUTFChars(jNativeLibDir, libDir);
+        }
+    }
 
     const char * path = env->GetStringUTFChars(jModelPath, nullptr);
     if (!path) return 0;

@@ -9,8 +9,12 @@ data class TranscribeResult(
     val nbest: List<Pair<String, Float>> = emptyList(),
 )
 
-class TranscribeEngine(private val modelPath: String, nThreads: Int = 4) : Closeable {
-    private var handle: Long = nativeOpen(modelPath, nThreads)
+class TranscribeEngine(
+    private val modelPath: String,
+    nThreads: Int = 4,
+    nativeLibDir: String? = null,
+) : Closeable {
+    private var handle: Long = nativeOpen(modelPath, nThreads, nativeLibDir)
     private var currentCandidates: List<String> = emptyList()
 
     init {
@@ -72,7 +76,7 @@ class TranscribeEngine(private val modelPath: String, nThreads: Int = 4) : Close
         }
     }
 
-    private external fun nativeOpen(modelPath: String, nThreads: Int): Long
+    private external fun nativeOpen(modelPath: String, nThreads: Int, nativeLibDir: String?): Long
     private external fun nativePrefetch(modelPath: String)
     private external fun nativeSetCandidates(handle: Long, candidates: Array<String>?): Int
     private external fun nativeTranscribe(handle: Long, pcm: FloatArray, language: String?): String

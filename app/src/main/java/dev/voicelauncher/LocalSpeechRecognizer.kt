@@ -10,7 +10,12 @@ import android.util.Log
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
@@ -21,6 +26,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import kotlin.math.abs
 
 data class SpeechResult(
     val text: String,
@@ -31,7 +37,18 @@ data class SpeechResult(
     val nbest: List<Pair<String, Float>> = emptyList(),
 )
 
+private data class SpeculativeDecodeResult(
+    val tr: TranscribeResult,
+    val padded: FloatArray,
+    val gain: Float,
+    val elapsedMs: Long,
+    val segSamplesCount: Int,
+    val preRollCount: Int,
+    val lang: String?,
+)
+
 class LocalSpeechRecognizer(context: Context) : Closeable {
+    private val nativeLibDir: String? = context.applicationInfo?.nativeLibraryDir
     private val modelsDir = File(context.filesDir, "models")
     private val recordingsDir = File(context.filesDir, "recordings")
     private val logFile = File(context.filesDir, "voice.log")
@@ -53,6 +70,32 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         activeEngine.prefetch()
     }
 
+    private fun detectOptimalAsrThreads(): Int {
+        val total = Runtime.getRuntime().availableProcessors()
+        if (total <= 2) return total.coerceAtLeast(1)
+        val freqs = LongArray(total)
+        var minFreq = Long.MAX_VALUE
+        var maxFreq = 0L
+        for (i in 0 until total) {
+            val f = runCatching {
+                File("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq")
+                    .readText().trim().toLong()
+            }.getOrDefault(0L)
+            if (f > 0L) {
+                freqs[i] = f
+                if (f < minFreq) minFreq = f
+                if (f > maxFreq) maxFreq = f
+            }
+        }
+        if (minFreq < maxFreq && maxFreq > 0L) {
+            val perfCores = freqs.count { it > minFreq }
+            if (perfCores >= 2) {
+                return perfCores.coerceIn(2, 6)
+            }
+        }
+        return total.coerceIn(2, 4)
+    }
+
     fun prepare() {
         if (engine != null && vad != null) return
 
@@ -62,8 +105,8 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         val ggufModel = findAsrModel()
             ?: error("Missing GGUF model in ${modelsDir.absolutePath}")
 
-        val threads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-        val created = TranscribeEngine(ggufModel.absolutePath, nThreads = threads)
+        val threads = detectOptimalAsrThreads()
+        val created = TranscribeEngine(ggufModel.absolutePath, nThreads = threads, nativeLibDir = nativeLibDir)
         // Tiny silent warmup so mmap weights are paged in before the first utterance.
         created.transcribe(FloatArray(3200), language = null)
         lastModelTouchMs = System.currentTimeMillis()
@@ -73,7 +116,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
             sileroVadModelConfig = SileroVadModelConfig(
                 model = vadModel.absolutePath,
                 threshold = 0.20f,
-                minSilenceDuration = 0.16f,
+                minSilenceDuration = 0.14f,
                 minSpeechDuration = 0.05f,
                 windowSize = WINDOW_SIZE,
                 maxSpeechDuration = 3.5f,
@@ -83,7 +126,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
             provider = "cpu",
         )
         vad = Vad(assetManager = null, config = vadConfig)
-        Log.d(TAG, "ASR (${ggufModel.name}, threads=$threads) + Silero VAD initialized")
+        Log.d(TAG, "ASR (${ggufModel.name}, threads=$threads, libDir=$nativeLibDir) + Silero VAD initialized")
     }
 
     fun setCandidates(candidates: List<String>) {
@@ -159,6 +202,15 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         var totalWritten = 0L
         var noiseFloor = 0.004f
 
+        val specScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        var speechActive = false
+        var speechStartSample = 0L
+        var lastVoiceSample = 0L
+        var specJob: Deferred<SpeculativeDecodeResult>? = null
+        var specEndSample = 0L
+        var specSegLen = 0
+        var specInvalidated = false
+
         audioRecord.startRecording()
         try {
             while (currentCoroutineContext().isActive) {
@@ -214,9 +266,11 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
 
                 val samples = if (read == WINDOW_SIZE) floatBuffer else floatBuffer.copyOf(read)
                 val readySegments = mutableListOf<Pair<FloatArray, FloatArray>>()
+                var vadSpeechNow = false
                 synchronized(vadLock) {
                     if (vad != null) {
                         activeVad.acceptWaveform(samples)
+                        vadSpeechNow = activeVad.isSpeechDetected()
                         while (!activeVad.empty()) {
                             val seg = activeVad.front()
                             val segStart = seg.start.toLong()
@@ -242,12 +296,100 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     }
                 }
 
+                // Speculative early decode: overlap ASR inference with VAD end-of-speech silence window
+                if (readySegments.isEmpty()) {
+                    if (!speechActive && vadSpeechNow) {
+                        speechActive = true
+                        speechStartSample = maxOf(0L, totalWritten - WINDOW_SIZE * 2L)
+                        lastVoiceSample = totalWritten
+                        specInvalidated = false
+                    } else if (speechActive && !vadSpeechNow) {
+                        speechActive = false
+                        if (specJob != null) {
+                            specInvalidated = true
+                            if (specJob?.isCompleted == true) specJob = null
+                        }
+                    }
+
+                    if (speechActive) {
+                        if (rms > gate * 1.15f) {
+                            lastVoiceSample = totalWritten
+                            if (specJob != null && totalWritten > specEndSample) {
+                                specInvalidated = true
+                            }
+                        } else if (
+                            specJob == null &&
+                            !recordOnly &&
+                            (lastVoiceSample - speechStartSample) >= 2560L &&
+                            (totalWritten - lastVoiceSample) >= 2L * WINDOW_SIZE
+                        ) {
+                            val oldestAvail = maxOf(0L, totalWritten - HISTORY_SAMPLES)
+                            val segStart = maxOf(oldestAvail, speechStartSample)
+                            val segEnd = minOf(totalWritten, lastVoiceSample + WINDOW_SIZE)
+                            val segLen = (segEnd - segStart).toInt()
+                            if (segLen >= 2560) {
+                                val preStart = maxOf(oldestAvail, segStart - PRE_ROLL_SAMPLES)
+                                val preLen = (segStart - preStart).coerceIn(0L, PRE_ROLL_SAMPLES.toLong()).toInt()
+                                val padded = FloatArray(PAD_SAMPLES + preLen + segLen + PAD_SAMPLES)
+                                for (k in 0 until preLen) {
+                                    padded[PAD_SAMPLES + k] = ringBuf[((preStart + k) % HISTORY_SAMPLES).toInt()]
+                                }
+                                for (k in 0 until segLen) {
+                                    padded[PAD_SAMPLES + preLen + k] = ringBuf[((segStart + k) % HISTORY_SAMPLES).toInt()]
+                                }
+                                val gain = normalizeQuietSpeech(padded, PAD_SAMPLES + preLen, segLen)
+                                val lang = language
+                                specEndSample = totalWritten
+                                specSegLen = segLen
+                                specInvalidated = false
+                                specJob = specScope.async {
+                                    val t0 = System.currentTimeMillis()
+                                    val tr = activeEngine.transcribe(padded, language = lang)
+                                    val elapsed = System.currentTimeMillis() - t0
+                                    SpeculativeDecodeResult(tr, padded, gain, elapsed, segLen, preLen, lang)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 for ((segSamples, preRoll) in readySegments) {
+                    speechActive = false
                     val segDurMs = segSamples.size * 1000.0 / SAMPLE_RATE
                     if (recordOnly) {
+                        specJob?.cancel()
+                        specJob = null
                         emit(SpeechResult("${segDurMs.toInt()}ms", 0f, segSamples, segDurMs))
                         continue
                     }
+
+                    val activeSpec = specJob
+                    val canUseSpec = activeSpec != null &&
+                        !specInvalidated &&
+                        abs(segSamples.size - specSegLen) <= WINDOW_SIZE * 5
+                    specJob = null
+                    specInvalidated = false
+
+                    if (canUseSpec && activeSpec != null) {
+                        val waitT0 = System.currentTimeMillis()
+                        val specOut = activeSpec.await()
+                        lastModelTouchMs = System.currentTimeMillis()
+                        val waitMs = lastModelTouchMs - waitT0
+                        val tr = specOut.tr
+                        val gainTag = if (specOut.gain > 1.05f) ", gain=${"%.1f".format(specOut.gain)}x" else ""
+                        val msg = "Cohere2Nano-FastTrie [SPEC] (wait=${waitMs}ms, asr=${specOut.elapsedMs}ms, lang=${specOut.lang ?: "auto"}, logp=${"%.2f".format(tr.avgLogProb)}, mgn=${"%.2f".format(tr.beamMargin)}$gainTag, ${specOut.segSamplesCount}+pre${specOut.preRollCount} samples): '${tr.text}'"
+                        Log.d(TAG, msg)
+                        runCatching { logFile.appendText("${System.currentTimeMillis()} $msg\n") }
+                        if (tr.text.isNotEmpty()) {
+                            emit(SpeechResult(tr.text, tr.avgLogProb, specOut.padded, segDurMs, tr.beamMargin, tr.nbest))
+                        }
+                        continue
+                    }
+
+                    if (activeSpec != null) {
+                        runCatching { activeSpec.join() }
+                    }
+
                     val t0 = System.currentTimeMillis()
                     val padded = FloatArray(PAD_SAMPLES + preRoll.size + segSamples.size + PAD_SAMPLES)
                     preRoll.copyInto(padded, destinationOffset = PAD_SAMPLES)
@@ -270,6 +412,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 }
             }
         } finally {
+            specScope.cancel()
             runCatching { aec?.release() }
             runCatching { audioRecord.stop() }
             audioRecord.release()

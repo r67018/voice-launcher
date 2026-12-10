@@ -49,6 +49,9 @@ android {
     }
 
     packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
         resources {
             excludes += listOf("META-INF/CONTRIBUTORS.md", "META-INF/LICENSE.md")
         }
