@@ -508,7 +508,7 @@ Available actions:
 Rules:
 1. To open an app, ALWAYS call {"act":"open_app","text":"<short app name>"} directly (use a name from Matching installed apps when shown). NEVER tap or scroll the home launcher / app drawer.
 2. For Android system settings (e.g. wireless debugging -> developer, Wi-Fi -> wifi, Bluetooth -> bluetooth), use open_settings directly first.
-3. In a chat app, ALWAYS check the header / "Ask <name>" field first: if it is a DIFFERENT person or bot than requested in Goal, tap "Back" to return to the chat list and open the right one — do NOT message the wrong chat!
+3. In a chat or messaging app, ALWAYS check the header / input placeholder first: if it is a DIFFERENT person, group, or bot than requested in Goal, tap "Back" to return to the list and open the right one — do NOT message the wrong chat!
 4. Use "type" ONLY on elements whose role is "edit". If the right chat/search "edit" box is already open, use "type" directly (do NOT tap the top header title). Once text is in the "edit" box, tap Send/送信/Search instead of typing again.
 5. NEVER invent an ID not in Current screen. If you see [NO SCREEN CHANGE] or landed on a wrong screen, use {"act":"back"} or pick a different element.
 6. As soon as the goal is achieved (e.g. switch is already [ON]/[OFF], song is playing, or message is sent and visible in the chat), IMMEDIATELY return {"act":"done","reason":"..."} — do NOT tap chat message bubbles.
