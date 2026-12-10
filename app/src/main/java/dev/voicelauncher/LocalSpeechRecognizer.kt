@@ -378,15 +378,14 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                                 quietSamples >= 3L * WINDOW_SIZE
                             ) {
                                 val specOut = runCatching { activeSpecNow.getCompleted() }.getOrNull()
-                                val earlyUnanimous = specOut != null &&
-                                    specOut.tr.nbest.size >= 2 &&
-                                    specOut.tr.nbest.drop(1).all { isSameApp(specOut.tr.text, it.first) }
                                 if (
                                     specOut != null &&
                                     specOut.tr.text.isNotEmpty() &&
                                     specOut.tr.avgLogProb > -0.60f &&
-                                    (specOut.tr.beamMargin >= 1.20f || earlyUnanimous) &&
-                                    canEarlyFire(specOut.tr.text)
+                                    canEarlyFire(specOut.tr.text) &&
+                                    (specOut.tr.beamMargin >= 1.20f ||
+                                        (specOut.tr.nbest.size >= 2 &&
+                                            specOut.tr.nbest.drop(1).all { isSameApp(specOut.tr.text, it.first) }))
                                 ) {
                                     lastModelTouchMs = System.currentTimeMillis()
                                     val quietMs = (quietSamples * 1000L) / SAMPLE_RATE
