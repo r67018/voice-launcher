@@ -15,7 +15,7 @@ import java.util.Locale
  * - Zero-dictionary Katakana expansion (alphabet readings + Romaji + en-gb IPA -> Katakana)
  * - Lazy Kuromoji IPADIC Kanji -> Kana preprocessing for eSpeak-NG ("ja")
  * - MS932 / Japanese script hygiene for learned aliases
- * - Mora-based weighted character length for duration guardrails
+ * - Mora-based weighted character length range for duration guardrails
  */
 class JapaneseLanguageProfile(context: Context) : LanguageProfile {
     override val languageCode: String = "ja"
@@ -63,27 +63,35 @@ class JapaneseLanguageProfile(context: Context) : LanguageProfile {
         return true
     }
 
-    override fun weightedCharLen(text: String): Double {
+    override fun weightedCharLenRange(text: String): Pair<Double, Double> {
         val cleaned = text.trim().trimEnd('。', '、', '.', ',', '!', '?', '！', '？', ' ', '　')
-        var weight = 0.0
+        var minW = 0.0
+        var maxW = 0.0
         for (tok in cleaned.split(TOKEN_SPLIT_REGEX)) {
             if (tok.isEmpty()) continue
             val bare = tok.replace(".", "")
-            if (bare.length in 1..4 && bare.all { it in 'A'..'Z' }) {
-                weight += bare.length * 3.0
+            if (bare.length == 1 && bare[0] in 'A'..'Z') {
+                minW += 2.0
+                maxW += 3.5
+            } else if (bare.length in 2..4 && bare.all { it in 'A'..'Z' }) {
+                minW += bare.length * 1.0
+                maxW += bare.length * 3.0
             } else {
                 val norm = AppCatalog.normalize(tok)
+                var w = 0.0
                 for (ch in norm) {
                     val code = ch.code
-                    weight += when {
+                    w += when {
                         ch in SMALL_KANA -> 0.5
                         code in 0x3040..0x30FF || code in 0x4E00..0x9FFF -> 2.0
                         else -> 1.0
                     }
                 }
+                minW += w
+                maxW += w
             }
         }
-        return maxOf(weight, 1.0)
+        return maxOf(minW, 1.0) to maxOf(maxW, 1.0)
     }
 
     private fun kanjiToKana(text: String): String {

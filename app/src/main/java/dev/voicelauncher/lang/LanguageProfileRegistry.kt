@@ -1,6 +1,7 @@
 package dev.voicelauncher.lang
 
 import android.content.Context
+import android.os.LocaleList
 import java.util.Locale
 
 /**
@@ -26,13 +27,29 @@ object LanguageProfileRegistry {
     }
 
     fun resolve(context: Context, languageCode: String? = null): LanguageProfile {
-        val code = (languageCode ?: getSelectedLanguageCode(context) ?: Locale.getDefault().language)
-            .lowercase(Locale.ROOT)
+        val explicit = (languageCode ?: getSelectedLanguageCode(context))?.lowercase(Locale.ROOT)
+        val code = explicit ?: detectDefaultLanguageCode()
         return when (code) {
             "ja" -> JapaneseLanguageProfile(context)
             "en" -> UniversalLanguageProfile("en", "English")
             else -> UniversalLanguageProfile(code, Locale(code).getDisplayLanguage(Locale.ENGLISH).ifBlank { code })
         }
+    }
+
+    private fun detectDefaultLanguageCode(): String {
+        val primary = Locale.getDefault()
+        if (primary.language.equals("ja", ignoreCase = true) ||
+            primary.country.equals("JP", ignoreCase = true)
+        ) {
+            return "ja"
+        }
+        val locales = LocaleList.getDefault()
+        for (i in 0 until locales.size()) {
+            if (locales[i].language.equals("ja", ignoreCase = true)) {
+                return "ja"
+            }
+        }
+        return primary.language.lowercase(Locale.ROOT)
     }
 
     fun supportedLanguages(): List<Pair<String, String>> = listOf(

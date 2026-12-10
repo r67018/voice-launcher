@@ -741,15 +741,17 @@ class MainActivity : ComponentActivity() {
     private suspend fun handleUtterance(result: SpeechResult) {
         val spoken = result.text
         val durMs = if (result.speechDurMs > 0.0) result.speechDurMs else (result.samples?.size ?: 0) * 1000.0 / 16000.0
-        val durPerUnit = if (durMs > 0.0) durMs / weightedCharLen(spoken) else 100.0
-        val tooShort = durMs > 0.0 && durPerUnit < MIN_DUR_MS_PER_UNIT &&
+        val (minUnits, maxUnits) = languageProfile.weightedCharLenRange(spoken)
+        val durPerMinUnit = if (durMs > 0.0) durMs / minUnits else 100.0
+        val durPerMaxUnit = if (durMs > 0.0) durMs / maxUnits else 100.0
+        val tooShort = durMs > 0.0 && durPerMinUnit < MIN_DUR_MS_PER_UNIT &&
             !(result.avgLogProb >= -0.70f && durMs >= 200.0)
-        val tooLongGreyZone = durMs > 0.0 && result.avgLogProb < DUR_UPPER_GREY_ZONE_LOG_PROB && durPerUnit > MAX_DUR_MS_PER_UNIT
+        val tooLongGreyZone = durMs > 0.0 && result.avgLogProb < DUR_UPPER_GREY_ZONE_LOG_PROB && durPerMaxUnit > MAX_DUR_MS_PER_UNIT
         val durGuardFailed = tooShort || tooLongGreyZone
         val lowMarginGuard = result.avgLogProb < LOW_MARGIN_LOG_PROB && result.beamMargin < LOW_MARGIN_THRESHOLD
         if (result.avgLogProb < MIN_TRIE_LOG_PROB || durGuardFailed || lowMarginGuard) {
             if (durGuardFailed && result.avgLogProb >= MIN_TRIE_LOG_PROB) {
-                Log.d(TAG, "Dur/Len guard rejected '$spoken' (dur=${durMs.toInt()}ms, d/w=${"%.0f".format(durPerUnit)}, logp=${"%.2f".format(result.avgLogProb)})")
+                Log.d(TAG, "Dur/Len guard rejected '$spoken' (dur=${durMs.toInt()}ms, d/min=${"%.0f".format(durPerMinUnit)}, d/max=${"%.0f".format(durPerMaxUnit)}, logp=${"%.2f".format(result.avgLogProb)})")
             } else if (lowMarginGuard && result.avgLogProb >= MIN_TRIE_LOG_PROB) {
                 Log.d(TAG, "Low-margin guard rejected '$spoken' (logp=${"%.2f".format(result.avgLogProb)}, mgn=${"%.2f".format(result.beamMargin)})")
             }
@@ -921,8 +923,6 @@ class MainActivity : ComponentActivity() {
             updateStatus("Listening...")
         }
     }
-
-    private fun weightedCharLen(text: String): Double = languageProfile.weightedCharLen(text)
 
     private fun findSuffixSuperstringApps(
         matchedText: String,

@@ -35,23 +35,30 @@ class UniversalLanguageProfile(
         }
         return text.none { ch ->
             val code = ch.code
-            code in 0x0600..0x06FF // Reject stray Arabic hallucinations on non-Arabic locales
+            code in 0x0600..0x06FF
         }
     }
 
-    override fun weightedCharLen(text: String): Double {
+    override fun weightedCharLenRange(text: String): Pair<Double, Double> {
         val cleaned = text.trim().trimEnd('。', '、', '.', ',', '!', '?', '！', '？', ' ', '　')
-        var weight = 0.0
+        var minW = 0.0
+        var maxW = 0.0
         for (tok in cleaned.split(TOKEN_SPLIT_REGEX)) {
             if (tok.isEmpty()) continue
             val bare = tok.replace(".", "")
-            if (bare.length in 1..4 && bare.all { it in 'A'..'Z' }) {
-                weight += bare.length * 3.0
+            if (bare.length == 1 && bare[0] in 'A'..'Z') {
+                minW += 2.0
+                maxW += 3.5
+            } else if (bare.length in 2..4 && bare.all { it in 'A'..'Z' }) {
+                minW += bare.length * 1.0
+                maxW += bare.length * 3.0
             } else {
-                weight += AppCatalog.normalize(tok).length.toDouble()
+                val len = AppCatalog.normalize(tok).length.toDouble()
+                minW += len
+                maxW += len
             }
         }
-        return maxOf(weight, 1.0)
+        return maxOf(minW, 1.0) to maxOf(maxW, 1.0)
     }
 
     companion object {

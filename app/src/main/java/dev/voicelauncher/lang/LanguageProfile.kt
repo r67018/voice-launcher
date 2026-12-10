@@ -26,6 +26,9 @@ interface LanguageProfile {
     /** Rejects foreign-script ASR hallucinations from polluting learned aliases and Trie candidates. */
     fun isAllowedLearnedAlias(text: String): Boolean
 
-    /** Language-appropriate phonetic unit length for utterance duration guardrails. */
-    fun weightedCharLen(text: String): Double
+    /**
+     * Language-appropriate phonetic unit length range (minUnits, maxUnits) for duration guardrails.
+     * Allows unspaced acronyms like "JAL" to be spoken either as a short word ("ジャル") or letter-by-letter.
+     */
+    fun weightedCharLenRange(text: String): Pair<Double, Double>
 }
