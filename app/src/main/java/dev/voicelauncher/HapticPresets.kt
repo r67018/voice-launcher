@@ -13,11 +13,53 @@ data class HapticPreset(
     val subtitle: String,
 )
 
+data class CustomHapticConfig(
+    val mode: String = MODE_PWLE,
+    val startHz: Int = 95,
+    val endHz: Int = 55,
+    val ampPct: Int = 100,
+    val durationMs: Int = 90,
+    val primitiveKey: String = "THUD",
+    val primitiveScalePct: Int = 100,
+) {
+    fun summaryText(): String =
+        if (mode == MODE_PWLE) {
+            "PWLE ${startHz}Hz→${endHz}Hz / 強さ${ampPct}% / ${durationMs}ms"
+        } else {
+            "$primitiveKey / 強さ${primitiveScalePct}%"
+        }
+
+    companion object {
+        const val MODE_PWLE = "pwle"
+        const val MODE_PRIMITIVE = "primitive"
+    }
+}
+
 object HapticPresets {
     private const val TAG = "HapticPresets"
     private const val PREFS_NAME = "voice_launcher_haptics"
     private const val KEY_PRESET_ID = "selected_preset_id"
+    private const val KEY_CUSTOM_MODE = "custom_mode"
+    private const val KEY_CUSTOM_START_HZ = "custom_start_hz"
+    private const val KEY_CUSTOM_END_HZ = "custom_end_hz"
+    private const val KEY_CUSTOM_AMP_PCT = "custom_amp_pct"
+    private const val KEY_CUSTOM_DURATION_MS = "custom_duration_ms"
+    private const val KEY_CUSTOM_PRIMITIVE = "custom_primitive"
+    private const val KEY_CUSTOM_PRIM_SCALE_PCT = "custom_prim_scale_pct"
+
     const val DEFAULT_ID = "current_lowtick_thud"
+    const val CUSTOM_ID = "custom"
+
+    val primitiveKeys: List<Pair<String, String>> = listOf(
+        "THUD" to "Thud (重い衝撃)",
+        "LOW_TICK" to "LowTick (低いコツッ)",
+        "QUICK_FALL" to "QuickFall (沈み込み)",
+        "QUICK_RISE" to "QuickRise (素早い立ち上がり)",
+        "SLOW_RISE" to "SlowRise (じわっと立ち上がり)",
+        "SPIN" to "Spin (回転感)",
+        "CLICK" to "Click (標準クリック)",
+        "TICK" to "Tick (軽い目盛り)",
+    )
 
     val all: List<HapticPreset> = listOf(
         HapticPreset(
@@ -46,11 +88,6 @@ object HapticPresets {
             subtitle = "QUICK_RISE(0.8) + THUD(1.0) — ぐっと立ち上がってドスン",
         ),
         HapticPreset(
-            id = "double_thud",
-            title = "二段重厚: Thud × 2",
-            subtitle = "THUD(0.75) + 35ms + THUD(1.0) — 重低音の2連打（ズン・ドン）",
-        ),
-        HapticPreset(
             id = "subtle_thud",
             title = "控えめ重厚: Thud 0.65",
             subtitle = "THUD(0.65) — 低さは保ちつつ軽快で上品",
@@ -67,11 +104,13 @@ object HapticPresets {
         ),
     )
 
-    fun getSelectedId(context: Context): String =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    fun getSelectedId(context: Context): String {
+        val raw = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .getString(KEY_PRESET_ID, DEFAULT_ID)
-            ?.takeIf { id -> all.any { it.id == id } }
             ?: DEFAULT_ID
+        if (raw == CUSTOM_ID) return CUSTOM_ID
+        return raw.takeIf { id -> all.any { it.id == id } } ?: DEFAULT_ID
+    }
 
     fun setSelectedId(context: Context, id: String) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -80,21 +119,60 @@ object HapticPresets {
             .apply()
     }
 
+    fun getCustomConfig(context: Context): CustomHapticConfig {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return CustomHapticConfig(
+            mode = prefs.getString(KEY_CUSTOM_MODE, CustomHapticConfig.MODE_PWLE) ?: CustomHapticConfig.MODE_PWLE,
+            startHz = prefs.getInt(KEY_CUSTOM_START_HZ, 95).coerceIn(50, 170),
+            endHz = prefs.getInt(KEY_CUSTOM_END_HZ, 55).coerceIn(50, 170),
+            ampPct = prefs.getInt(KEY_CUSTOM_AMP_PCT, 100).coerceIn(10, 100),
+            durationMs = prefs.getInt(KEY_CUSTOM_DURATION_MS, 90).coerceIn(40, 260),
+            primitiveKey = prefs.getString(KEY_CUSTOM_PRIMITIVE, "THUD") ?: "THUD",
+            primitiveScalePct = prefs.getInt(KEY_CUSTOM_PRIM_SCALE_PCT, 100).coerceIn(5, 100),
+        )
+    }
+
+    fun saveCustomConfig(context: Context, config: CustomHapticConfig) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_CUSTOM_MODE, config.mode)
+            .putInt(KEY_CUSTOM_START_HZ, config.startHz.coerceIn(50, 170))
+            .putInt(KEY_CUSTOM_END_HZ, config.endHz.coerceIn(50, 170))
+            .putInt(KEY_CUSTOM_AMP_PCT, config.ampPct.coerceIn(10, 100))
+            .putInt(KEY_CUSTOM_DURATION_MS, config.durationMs.coerceIn(40, 260))
+            .putString(KEY_CUSTOM_PRIMITIVE, config.primitiveKey)
+            .putInt(KEY_CUSTOM_PRIM_SCALE_PCT, config.primitiveScalePct.coerceIn(5, 100))
+            .apply()
+    }
+
     fun playSelected(context: Context) {
-        play(context, getSelectedId(context))
+        val id = getSelectedId(context)
+        if (id == CUSTOM_ID) {
+            playCustom(context, getCustomConfig(context))
+        } else {
+            play(context, id)
+        }
+    }
+
+    fun playCustom(context: Context, config: CustomHapticConfig) {
+        runCatching {
+            val vibrator = getVibrator(context) ?: return
+            if (!vibrator.hasVibrator()) return
+            val effect = buildCustomEffect(vibrator, config)
+            vibrator.vibrate(effect)
+        }.onFailure { e ->
+            Log.w(TAG, "Failed to play custom haptic $config", e)
+        }
     }
 
     fun play(context: Context, presetId: String) {
+        if (presetId == CUSTOM_ID) {
+            playCustom(context, getCustomConfig(context))
+            return
+        }
         runCatching {
-            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                context.getSystemService(VibratorManager::class.java)?.defaultVibrator
-            } else {
-                @Suppress("DEPRECATION")
-                context.getSystemService(Vibrator::class.java)
-            } ?: return
-
+            val vibrator = getVibrator(context) ?: return
             if (!vibrator.hasVibrator()) return
-
             val effect = buildEffect(vibrator, presetId)
             vibrator.vibrate(effect)
         }.onFailure { e ->
@@ -102,17 +180,71 @@ object HapticPresets {
         }
     }
 
-    private fun buildEffect(vibrator: Vibrator, presetId: String): VibrationEffect {
-        if (presetId == "os_heavy_click") {
-            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
-            } else {
-                VibrationEffect.createOneShot(32L, 220)
+    private fun getVibrator(context: Context): Vibrator? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+        } else {
+            @Suppress("DEPRECATION")
+            context.getSystemService(Vibrator::class.java)
+        }
+
+    private fun buildCustomEffect(vibrator: Vibrator, config: CustomHapticConfig): VibrationEffect {
+        if (config.mode == CustomHapticConfig.MODE_PWLE) {
+            val total = config.durationMs.coerceIn(40, 260).toLong()
+            val bodyMs = (total * 65L / 100L).coerceAtLeast(20L)
+            val decayMs = (total - bodyMs).coerceAtLeast(20L)
+            val amp = (config.ampPct.coerceIn(10, 100) / 100f)
+            buildPwleEnvelope(
+                startHz = config.startHz.coerceIn(50, 170).toFloat(),
+                endHz = config.endHz.coerceIn(50, 170).toFloat(),
+                amp = amp,
+                bodyMs = bodyMs,
+                decayMs = decayMs,
+            )?.let { return it }
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val primId = resolvePrimitiveId(config.primitiveKey)
+            val scale = (config.primitiveScalePct.coerceIn(5, 100) / 100f)
+            if (vibrator.areAllPrimitivesSupported(primId)) {
+                return VibrationEffect.startComposition()
+                    .addPrimitive(primId, scale)
+                    .compose()
             }
         }
 
+        return fallbackHeavyClick()
+    }
+
+    private fun resolvePrimitiveId(key: String): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            when (key) {
+                "LOW_TICK" -> VibrationEffect.Composition.PRIMITIVE_LOW_TICK
+                "QUICK_FALL" -> VibrationEffect.Composition.PRIMITIVE_QUICK_FALL
+                "QUICK_RISE" -> VibrationEffect.Composition.PRIMITIVE_QUICK_RISE
+                "SLOW_RISE" -> VibrationEffect.Composition.PRIMITIVE_SLOW_RISE
+                "SPIN" -> VibrationEffect.Composition.PRIMITIVE_SPIN
+                "CLICK" -> VibrationEffect.Composition.PRIMITIVE_CLICK
+                "TICK" -> VibrationEffect.Composition.PRIMITIVE_TICK
+                else -> VibrationEffect.Composition.PRIMITIVE_THUD
+            }
+        } else {
+            0
+        }
+
+    private fun buildEffect(vibrator: Vibrator, presetId: String): VibrationEffect {
+        if (presetId == "os_heavy_click") {
+            return fallbackHeavyClick()
+        }
+
         if (presetId == "pwle_subbass") {
-            buildPwleSubbassEffect()?.let { return it }
+            buildPwleEnvelope(
+                startHz = 95f,
+                endHz = 55f,
+                amp = 1.0f,
+                bodyMs = 60L,
+                decayMs = 40L,
+            )?.let { return it }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -151,12 +283,6 @@ object HapticPresets {
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 1.0f)
                         .compose()
                 }
-                "double_thud" -> if (hasThud) {
-                    return VibrationEffect.startComposition()
-                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 0.75f)
-                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 1.0f, 35)
-                        .compose()
-                }
                 "subtle_thud" -> if (hasThud) {
                     return VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 0.65f)
@@ -171,14 +297,23 @@ object HapticPresets {
             }
         }
 
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        return fallbackHeavyClick()
+    }
+
+    private fun fallbackHeavyClick(): VibrationEffect =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             VibrationEffect.createPredefined(VibrationEffect.EFFECT_HEAVY_CLICK)
         } else {
             VibrationEffect.createOneShot(32L, 220)
         }
-    }
 
-    private fun buildPwleSubbassEffect(): VibrationEffect? {
+    private fun buildPwleEnvelope(
+        startHz: Float,
+        endHz: Float,
+        amp: Float,
+        bodyMs: Long,
+        decayMs: Long,
+    ): VibrationEffect? {
         return runCatching {
             val builderClass = Class.forName("android.os.VibrationEffect\$WaveformEnvelopeBuilder")
             val builder = builderClass.getDeclaredConstructor().newInstance()
@@ -191,10 +326,12 @@ object HapticPresets {
             )
             val build = builderClass.getMethod("build")
 
-            setInitFreq.invoke(builder, 95f)
-            addCp.invoke(builder, 1.0f, 75f, 25L)
-            addCp.invoke(builder, 0.85f, 55f, 55L)
-            addCp.invoke(builder, 0.0f, 50f, 40L)
+            val safeStart = startHz.coerceIn(50f, 170f)
+            val safeEnd = endHz.coerceIn(50f, 170f)
+            val safeAmp = amp.coerceIn(0.05f, 1.0f)
+            setInitFreq.invoke(builder, safeStart)
+            addCp.invoke(builder, safeAmp, safeEnd, bodyMs.coerceAtLeast(20L))
+            addCp.invoke(builder, 0.0f, safeEnd, decayMs.coerceAtLeast(20L))
             build.invoke(builder) as? VibrationEffect
         }.onFailure { e ->
             Log.w(TAG, "PWLE v2 unavailable, falling back", e)
