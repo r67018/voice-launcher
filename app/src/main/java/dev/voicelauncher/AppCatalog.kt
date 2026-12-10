@@ -20,6 +20,7 @@ object AppCatalog {
     fun load(
         context: Context,
         learnedAliases: Map<String, Set<String>> = emptyMap(),
+        catalogLocales: List<Locale> = listOf(Locale.getDefault(), Locale.ENGLISH),
     ): List<LaunchableApp> {
         val pm = context.packageManager
         val selfPackage = context.packageName
@@ -29,7 +30,7 @@ object AppCatalog {
             .filter { it.activityInfo.packageName != selfPackage }
             .distinctBy { it.activityInfo.packageName }
 
-        val targetLocales = listOf(Locale.getDefault(), Locale.ENGLISH, Locale.JAPANESE)
+        val targetLocales = (listOf(Locale.getDefault()) + catalogLocales)
             .distinctBy { it.language }
 
         val entries = resolved

@@ -2,7 +2,7 @@ package dev.voicelauncher
 
 import android.content.Context
 import android.util.Log
-import com.atilika.kuromoji.ipadic.Tokenizer
+import dev.voicelauncher.lang.LanguageProfile
 import java.io.File
 import java.text.Normalizer
 import java.util.Locale
@@ -16,16 +16,15 @@ object EspeakPhonemizer {
     external fun nativeTextToIpa(voice: String, text: String): String
 }
 
-class PhoneticMatcher(private val context: Context) {
+class PhoneticMatcher(
+    private val context: Context,
+    private val languageProfile: LanguageProfile,
+) {
     @Volatile
     private var ready = false
     private var cacheLoaded = false
     private val appIpaCache = mutableMapOf<String, List<Pair<String, String>>>() // pkg -> list of (rawText, broadIpa)
-    private val cacheFile = File(context.filesDir, "app_ipa_v4.cache")
-    private val jaTokenizer: Tokenizer by lazy {
-        val t0 = System.currentTimeMillis()
-        Tokenizer().also { Log.d(TAG, "Kuromoji IPADIC initialized in ${System.currentTimeMillis() - t0}ms") }
-    }
+    private val cacheFile = File(context.filesDir, "app_ipa_v4_${languageProfile.languageCode}.cache")
 
     @Synchronized
     fun ensureInitialized(): Boolean {
@@ -164,12 +163,11 @@ class PhoneticMatcher(private val context: Context) {
         if (clean.isEmpty()) return ""
 
         val voice: String
-        if (hasKana(clean) || hasKanji(clean)) {
-            val converted = if (hasKanji(clean)) kanjiToKana(clean) else clean
-            val noKanji = KANJI_REGEX.replace(converted, " ").trim()
-            if (noKanji.isEmpty()) return ""
-            voice = if (hasKana(noKanji)) "ja" else "en"
-            clean = noKanji
+        val langPrepared = languageProfile.prepareTextForIpa(clean)
+        if (langPrepared != null) {
+            if (langPrepared.second.isEmpty()) return ""
+            voice = langPrepared.first
+            clean = langPrepared.second
         } else if (clean.any { it in '\uAC00'..'\uD7AF' }) {
             voice = "ko"
         } else if (clean.any { it in '\u0400'..'\u04FF' }) {
@@ -183,25 +181,6 @@ class PhoneticMatcher(private val context: Context) {
         val rawIpa = EspeakPhonemizer.nativeTextToIpa(voice, clean)
         val noLangTag = LANG_TAG_REGEX.replace(rawIpa, "")
         return broadIpa(noLangTag)
-    }
-
-    private fun kanjiToKana(text: String): String {
-        return runCatching {
-            val sb = StringBuilder(text.length * 2)
-            for (tok in jaTokenizer.tokenize(text)) {
-                val surf = tok.surface
-                val reading = tok.reading
-                if (hasKanji(surf) && !reading.isNullOrEmpty() && reading != "*") {
-                    sb.append(reading)
-                } else {
-                    sb.append(surf)
-                }
-            }
-            sb.toString()
-        }.getOrElse {
-            Log.w(TAG, "Kuromoji tokenize failed for '$text'", it)
-            text
-        }
     }
 
     fun scoreApp(queryRaw: String, queryIpa: String, app: LaunchableApp): Double {

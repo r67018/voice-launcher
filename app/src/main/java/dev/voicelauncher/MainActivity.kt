@@ -37,6 +37,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import dev.voicelauncher.lang.LanguageProfile
+import dev.voicelauncher.lang.LanguageProfileRegistry
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -50,6 +52,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var pinnedContainer: LinearLayout
     private lateinit var appDrawerView: AppDrawerView
     private lateinit var pickerContainer: LinearLayout
+    private lateinit var languageProfile: LanguageProfile
     private lateinit var speechRecognizer: LocalSpeechRecognizer
     private lateinit var appMatcher: AppMatcher
 
@@ -234,10 +237,11 @@ class MainActivity : ComponentActivity() {
             },
         )
 
+        languageProfile = LanguageProfileRegistry.resolve(this)
         speechRecognizer = LocalSpeechRecognizer(this)
-        speechRecognizer.language = null // Auto multilingual
-        appMatcher = AppMatcher(this)
-        installedApps = AppCatalog.load(this, appMatcher.getLearnedAliases())
+        speechRecognizer.language = languageProfile.recognizerLanguage
+        appMatcher = AppMatcher(this, languageProfile)
+        installedApps = AppCatalog.load(this, appMatcher.getLearnedAliases(), languageProfile.catalogLocales)
         appDrawerView.setApps(installedApps)
         renderPinnedApps()
 
@@ -513,8 +517,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun loadExpandedApps(): List<LaunchableApp> {
-        val raw = AppCatalog.load(this@MainActivity, appMatcher.getLearnedAliases())
-        return appMatcher.expandAppsWithKana(raw)
+        val raw = AppCatalog.load(this@MainActivity, appMatcher.getLearnedAliases(), languageProfile.catalogLocales)
+        return appMatcher.expandAppsForLanguage(raw)
     }
 
     private fun appSignature(apps: List<LaunchableApp>): Set<String> =
@@ -641,7 +645,7 @@ class MainActivity : ComponentActivity() {
                 updateStatus("Loading Cohere Transcribe 2 Nano...")
                 withContext(Dispatchers.Default) {
                     speechRecognizer.prepare()
-                    val snapshot = appMatcher.expandAppsWithKana(installedApps)
+                    val snapshot = appMatcher.expandAppsForLanguage(installedApps)
                     installedApps = snapshot
                     lastAppSignature = appSignature(snapshot)
                     val candidates = snapshot.flatMap { listOf(it.label) + it.aliases }.distinct()
@@ -918,28 +922,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun weightedCharLen(text: String): Double {
-        val cleaned = text.trim().trimEnd('。', '、', '.', ',', '!', '?', '！', '？', ' ', '　')
-        var weight = 0.0
-        for (tok in cleaned.split(Regex("[\\s・\\-_/]+"))) {
-            if (tok.isEmpty()) continue
-            val bare = tok.replace(".", "")
-            if (bare.length in 1..4 && bare.all { it in 'A'..'Z' }) {
-                weight += bare.length * 3.0
-            } else {
-                val norm = AppCatalog.normalize(tok)
-                for (ch in norm) {
-                    val code = ch.code
-                    weight += when {
-                        ch in SMALL_KANA -> 0.5
-                        code in 0x3040..0x30FF || code in 0x4E00..0x9FFF -> 2.0
-                        else -> 1.0
-                    }
-                }
-            }
-        }
-        return maxOf(weight, 1.0)
-    }
+    private fun weightedCharLen(text: String): Double = languageProfile.weightedCharLen(text)
 
     private fun findSuffixSuperstringApps(
         matchedText: String,
@@ -1165,6 +1148,5 @@ class MainActivity : ComponentActivity() {
         private const val MIN_DUR_MS_PER_UNIT = 70.0
         private const val MAX_DUR_MS_PER_UNIT = 180.0
         private const val MAX_PICKER_CANDIDATES = 3
-        private const val SMALL_KANA = "っッゃゅょャュョぁぃぅぇぉァィゥェォ"
     }
 }

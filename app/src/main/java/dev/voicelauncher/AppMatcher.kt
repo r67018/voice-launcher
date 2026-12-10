@@ -4,6 +4,7 @@ import android.content.Context
 import android.icu.text.Transliterator
 import android.os.Build
 import android.util.Log
+import dev.voicelauncher.lang.LanguageProfile
 import java.io.Closeable
 import java.util.Locale
 
@@ -21,15 +22,26 @@ data class FallbackClassification(
     val margin: Double,
 )
 
-class AppMatcher(private val context: Context) : Closeable {
+class AppMatcher(
+    private val context: Context,
+    private val languageProfile: LanguageProfile,
+) : Closeable {
     private val prefs = context.getSharedPreferences("voice_launcher_prefs", Context.MODE_PRIVATE)
-    private val phoneticMatcher = PhoneticMatcher(context)
-    private val kanaGenerator = PhoneticKanaGenerator(context)
+    private val phoneticMatcher = PhoneticMatcher(context, languageProfile)
 
-    fun expandAppsWithKana(apps: List<LaunchableApp>): List<LaunchableApp> {
-        return runCatching { kanaGenerator.expandApps(apps, phoneticMatcher) }
-            .onFailure { Log.e(TAG, "PhoneticKanaGenerator failed", it) }
-            .getOrDefault(apps)
+    fun expandAppsForLanguage(apps: List<LaunchableApp>): List<LaunchableApp> {
+        return languageProfile.expandApps(apps, phoneticMatcher)
+    }
+
+    fun clearAllLearnedAliases() {
+        val editor = prefs.edit()
+        for (k in prefs.all.keys) {
+            if (k.startsWith(LEARNED_PREFIX) || k.startsWith(PREF_PREFIX)) {
+                editor.remove(k)
+            }
+        }
+        editor.apply()
+        Log.d(TAG, "Cleared all learned aliases and disambiguation choices")
     }
 
     fun rememberChoice(matchedKey: String, candidates: List<LaunchableApp>, packageName: String) {
@@ -52,7 +64,7 @@ class AppMatcher(private val context: Context) : Closeable {
     fun learnAlias(alias: String, packageName: String, apps: List<LaunchableApp> = emptyList()) {
         val cleaned = alias.trim().trimEnd('。', '、', '.', ',', '!', '?', '！', '？', ' ', '　')
         if (cleaned.isEmpty()) return
-        if (!isCleanAliasScript(cleaned)) {
+        if (!languageProfile.isAllowedLearnedAlias(cleaned)) {
             Log.w(TAG, "Skipped foreign-script alias '$cleaned' -> $packageName")
             return
         }
@@ -101,7 +113,7 @@ class AppMatcher(private val context: Context) : Closeable {
             if (k.startsWith(LEARNED_PREFIX) && v is Set<*>) {
                 val pkg = k.removePrefix(LEARNED_PREFIX)
                 val raw = v.filterIsInstance<String>()
-                val clean = raw.filter { isCleanAliasScript(it) }.toSet()
+                val clean = raw.filter { languageProfile.isAllowedLearnedAlias(it) }.toSet()
                 if (clean.size != raw.size) {
                     val ed = editor ?: prefs.edit().also { editor = it }
                     if (clean.isEmpty()) ed.remove(k) else ed.putStringSet(k, clean)
@@ -112,20 +124,6 @@ class AppMatcher(private val context: Context) : Closeable {
         }
         editor?.apply()
         return out
-    }
-
-    private fun isCleanAliasScript(text: String): Boolean {
-        val encoder = runCatching { java.nio.charset.Charset.forName("MS932").newEncoder() }.getOrNull()
-        for (ch in text) {
-            val code = ch.code
-            if (code < 128 || code in 0x3000..0x30FF || code in 0xFF00..0xFF9F) continue
-            if (encoder != null) {
-                if (!encoder.canEncode(ch)) return false
-            } else if (code !in 0x4E00..0x9FFF) {
-                return false
-            }
-        }
-        return true
     }
 
     fun getRememberedPackage(matchedKey: String): String? {
