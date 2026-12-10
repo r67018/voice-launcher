@@ -115,7 +115,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         val vadConfig = VadModelConfig(
             sileroVadModelConfig = SileroVadModelConfig(
                 model = vadModel.absolutePath,
-                threshold = 0.12f,
+                threshold = 0.18f,
                 minSilenceDuration = 0.14f,
                 minSpeechDuration = 0.05f,
                 windowSize = WINDOW_SIZE,
@@ -255,7 +255,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     noiseFloor
                 }.coerceIn(0.0006f, 0.015f)
 
-                val gate = maxOf(noiseFloor * 1.7f, 0.0018f)
+                val gate = maxOf(noiseFloor * 1.5f, 0.0009f)
                 if (rms <= gate) {
                     bandLevels.fill(0f)
                 } else {
@@ -285,14 +285,14 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
 
                 // Noise-gated pre-VAD expander on HPF'd audio:
                 // - 1.0x during silence/room-hum so Silero VAD closes crisply (zero 3s hangs)
-                // - Boosts soft muttering ("ボソ声") smoothly up to 6.0x (targeting RMS ~0.045)
-                //   so Silero VAD catches quiet whispers from the very first consonant.
-                val vadGate = maxOf(noiseFloor * 1.30f, 0.0012f)
+                // - Boosts soft muttering ("ボソ声") smoothly up to 16.0x (targeting RMS ~0.08)
+                //   so Silero VAD catches quiet whispers even in silent late-night rooms.
+                val vadGate = maxOf(noiseFloor * 1.35f, 0.0007f)
                 val vadGain = if (rms <= vadGate) {
                     1.0f
                 } else {
-                    val targetGain = (0.045f / rms).coerceIn(1.0f, 6.0f)
-                    val ramp = ((rms / vadGate) - 1.0f).coerceIn(0f, 1.0f)
+                    val targetGain = (0.08f / rms).coerceIn(1.0f, 16.0f)
+                    val ramp = (((rms / vadGate) - 1.0f) * 2.5f).coerceIn(0f, 1f)
                     1.0f + (targetGain - 1.0f) * ramp
                 }
                 val vadSamples = if (vadGain > 1.02f) {
@@ -358,7 +358,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                             specInvalidated = false
                         }
 
-                        val voiceRmsThreshold = maxOf(noiseFloor * 1.35f, 0.0014f)
+                        val voiceRmsThreshold = maxOf(noiseFloor * 1.35f, 0.0008f)
                         if (rms > voiceRmsThreshold) {
                             lastVoiceSample = totalWritten
                             if (specJob != null && totalWritten > specEndSample) {
@@ -428,7 +428,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                                     for (k in 0 until segLen) {
                                         padded[PAD_SAMPLES + preLen + k] = ringBuf[((segStart + k) % HISTORY_SAMPLES).toInt()]
                                     }
-                                    val gain = normalizeQuietSpeech(padded, PAD_SAMPLES + preLen, segLen)
+                                    val gain = normalizeQuietSpeech(padded, PAD_SAMPLES + preLen, segLen, noiseFloor)
                                     val lang = language
                                     specEndSample = totalWritten
                                     specSegLen = segLen
@@ -485,7 +485,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     val padded = FloatArray(PAD_SAMPLES + preRoll.size + segSamples.size + PAD_SAMPLES)
                     preRoll.copyInto(padded, destinationOffset = PAD_SAMPLES)
                     segSamples.copyInto(padded, destinationOffset = PAD_SAMPLES + preRoll.size)
-                    val gain = normalizeQuietSpeech(padded, PAD_SAMPLES + preRoll.size, segSamples.size)
+                    val gain = normalizeQuietSpeech(padded, PAD_SAMPLES + preRoll.size, segSamples.size, noiseFloor)
                     val lang = language
                     val tr = activeEngine.transcribe(padded, language = lang)
                     val text = tr.text
@@ -510,9 +510,14 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         }
     }.flowOn(Dispatchers.Default)
 
-    private fun normalizeQuietSpeech(padded: FloatArray, speechOffset: Int, speechLen: Int): Float {
+    private fun normalizeQuietSpeech(
+        padded: FloatArray,
+        speechOffset: Int,
+        speechLen: Int,
+        noiseFloor: Float = 0.001f,
+    ): Float {
         // 1st-order ~80Hz high-pass filter at 16kHz (RC/(RC+dt)=0.9695): strips DC offset & handling rumble
-        // before peak measurement and gain amplification (<0.1ms).
+        // before energy measurement and gain amplification (<0.1ms).
         if (padded.isNotEmpty()) {
             var prevX = padded[0]
             var prevY = 0f
@@ -525,16 +530,32 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
             }
         }
         var peak = 0f
+        var sumSq = 0.0
         val end = minOf(padded.size, speechOffset + speechLen)
+        val count = (end - speechOffset).coerceAtLeast(1)
         for (i in speechOffset until end) {
-            val a = kotlin.math.abs(padded[i])
+            val s = padded[i]
+            val a = abs(s)
             if (a > peak) peak = a
+            sumSq += (s * s).toDouble()
         }
-        // Only boost genuinely quiet speech (leave pure silence and normal/loud speech untouched).
-        if (peak < 0.003f || peak >= 0.45f) return 1.0f
-        val gain = (0.50f / peak).coerceAtMost(16.0f)
+        val speechRms = kotlin.math.sqrt(sumSq / count).toFloat()
+        // Leave pure silence / room-hum and already-loud speech untouched.
+        if (peak < 0.0008f || speechRms < maxOf(noiseFloor * 1.15f, 0.00035f) || peak >= 0.45f) {
+            return 1.0f
+        }
+        // RMS-aware gain targeting normal conversational level (~0.09 RMS) so soft muttering ("ボソ声")
+        // isn't crushed by a single plosive spike, with smooth tanh soft-limiting above 0.85.
+        val rmsGain = 0.09f / speechRms
+        val peakGain = 0.65f / peak
+        val gain = maxOf(peakGain, minOf(rmsGain, peakGain * 2.5f)).coerceIn(1.0f, 40.0f)
         for (i in padded.indices) {
-            padded[i] = (padded[i] * gain).coerceIn(-0.99f, 0.99f)
+            val v = padded[i] * gain
+            padded[i] = when {
+                v > 0.85f -> 0.85f + 0.14f * kotlin.math.tanh(((v - 0.85f) / 0.14f).toDouble()).toFloat()
+                v < -0.85f -> -0.85f + 0.14f * kotlin.math.tanh(((v + 0.85f) / 0.14f).toDouble()).toFloat()
+                else -> v
+            }
         }
         return gain
     }
