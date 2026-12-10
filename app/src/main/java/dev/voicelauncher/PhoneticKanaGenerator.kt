@@ -11,7 +11,7 @@ import java.util.Locale
  * cached on disk so repeated app loads cost <1ms and inference costs 0ms extra.
  */
 class PhoneticKanaGenerator(context: Context) {
-    private val cacheFile = File(context.filesDir, "app_kana_v1.cache")
+    private val cacheFile = File(context.filesDir, "app_kana_v2.cache")
     private val cache = mutableMapOf<String, List<String>>()
     private var cacheLoaded = false
 
@@ -63,6 +63,13 @@ class PhoneticKanaGenerator(context: Context) {
             if (src.isEmpty() || !src.all { it.code < 128 }) continue
             if (!src.any { it.isLetter() }) continue
 
+            // 0) Universal English alphabet -> Katakana reading for 2..4 char ALL-CAPS acronyms (ANA -> エーエヌエー, JR -> ジェイアール, etc.)
+            val trimmed = src.trim()
+            if (trimmed.length in 2..4 && trimmed.all { it in 'A'..'Z' }) {
+                val spelled = trimmed.mapNotNull { letterToKatakana(it) }.joinToString("")
+                if (spelled.length >= 2) result.add(spelled)
+            }
+
             // 1) Universal Romaji -> Katakana (strict syllable match; catches Osaifu-Keitai, Mochita, Twinte, etc.)
             val rmParts = src.trim().split(Regex("[\\s\\-:]+")).filter { it.isNotEmpty() }
             if (rmParts.isNotEmpty() && rmParts.all { p -> p.length >= 3 && p.all { it.isLetter() } }) {
@@ -99,6 +106,36 @@ class PhoneticKanaGenerator(context: Context) {
             }
         }
         return result.toList()
+    }
+
+    private fun letterToKatakana(ch: Char): String? = when (ch) {
+        'A' -> "エー"
+        'B' -> "ビー"
+        'C' -> "シー"
+        'D' -> "ディー"
+        'E' -> "イー"
+        'F' -> "エフ"
+        'G' -> "ジー"
+        'H' -> "エイチ"
+        'I' -> "アイ"
+        'J' -> "ジェイ"
+        'K' -> "ケー"
+        'L' -> "エル"
+        'M' -> "エム"
+        'N' -> "エヌ"
+        'O' -> "オー"
+        'P' -> "ピー"
+        'Q' -> "キュー"
+        'R' -> "アール"
+        'S' -> "エス"
+        'T' -> "ティー"
+        'U' -> "ユー"
+        'V' -> "ブイ"
+        'W' -> "ダブリュー"
+        'X' -> "エックス"
+        'Y' -> "ワイ"
+        'Z' -> "ゼット"
+        else -> null
     }
 
     private fun loadCache() {

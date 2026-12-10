@@ -52,6 +52,10 @@ class AppMatcher(private val context: Context) : Closeable {
     fun learnAlias(alias: String, packageName: String, apps: List<LaunchableApp> = emptyList()) {
         val cleaned = alias.trim().trimEnd('。', '、', '.', ',', '!', '?', '！', '？', ' ', '　')
         if (cleaned.isEmpty()) return
+        if (!isCleanAliasScript(cleaned)) {
+            Log.w(TAG, "Skipped foreign-script alias '$cleaned' -> $packageName")
+            return
+        }
         if (apps.isNotEmpty()) {
             val targetApp = apps.firstOrNull { it.packageName == packageName }
             if (targetApp != null) {
@@ -92,14 +96,36 @@ class AppMatcher(private val context: Context) : Closeable {
 
     fun getLearnedAliases(): Map<String, Set<String>> {
         val out = mutableMapOf<String, Set<String>>()
+        var editor: android.content.SharedPreferences.Editor? = null
         for ((k, v) in prefs.all) {
             if (k.startsWith(LEARNED_PREFIX) && v is Set<*>) {
                 val pkg = k.removePrefix(LEARNED_PREFIX)
-                val set = v.filterIsInstance<String>().toSet()
-                if (set.isNotEmpty()) out[pkg] = set
+                val raw = v.filterIsInstance<String>()
+                val clean = raw.filter { isCleanAliasScript(it) }.toSet()
+                if (clean.size != raw.size) {
+                    val ed = editor ?: prefs.edit().also { editor = it }
+                    if (clean.isEmpty()) ed.remove(k) else ed.putStringSet(k, clean)
+                    Log.w(TAG, "Pruned foreign-script learned aliases for $pkg: ${raw - clean}")
+                }
+                if (clean.isNotEmpty()) out[pkg] = clean
             }
         }
+        editor?.apply()
         return out
+    }
+
+    private fun isCleanAliasScript(text: String): Boolean {
+        val encoder = runCatching { java.nio.charset.Charset.forName("MS932").newEncoder() }.getOrNull()
+        for (ch in text) {
+            val code = ch.code
+            if (code < 128 || code in 0x3000..0x30FF || code in 0xFF00..0xFF9F) continue
+            if (encoder != null) {
+                if (!encoder.canEncode(ch)) return false
+            } else if (code !in 0x4E00..0x9FFF) {
+                return false
+            }
+        }
+        return true
     }
 
     fun getRememberedPackage(matchedKey: String): String? {

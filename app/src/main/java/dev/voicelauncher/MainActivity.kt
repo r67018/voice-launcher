@@ -925,7 +925,7 @@ class MainActivity : ComponentActivity() {
             if (tok.isEmpty()) continue
             val bare = tok.replace(".", "")
             if (bare.length in 1..4 && bare.all { it in 'A'..'Z' }) {
-                weight += bare.length * 2.0
+                weight += bare.length * 3.0
             } else {
                 val norm = AppCatalog.normalize(tok)
                 for (ch in norm) {
