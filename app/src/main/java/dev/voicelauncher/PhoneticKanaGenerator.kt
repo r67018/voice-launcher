@@ -11,7 +11,7 @@ import java.util.Locale
  * cached on disk so repeated app loads cost <1ms and inference costs 0ms extra.
  */
 class PhoneticKanaGenerator(context: Context) {
-    private val cacheFile = File(context.filesDir, "app_kana_v3.cache")
+    private val cacheFile = File(context.filesDir, "app_kana_v4.cache")
     private val cache = mutableMapOf<String, List<String>>()
     private var cacheLoaded = false
 
@@ -64,14 +64,22 @@ class PhoneticKanaGenerator(context: Context) {
             val hasAsciiAlpha = src.any { it in 'A'..'Z' || it in 'a'..'z' }
             val hasJp = src.any { it in '\u3040'..'\u30FF' || it in '\u4E00'..'\u9FFF' }
 
-            // Mixed ASCII + Japanese leading 1..3 letter prefix (e.g. Vポイント -> ブイポイント, d払い -> ディー払い)
+            // Mixed ASCII + Japanese leading 1..4 letter prefix (e.g. Vポイント -> ブイポイント, d払い -> ディー払い, JAL マイル -> ジャルマイル/ジェイエーエルマイル)
             if (hasAsciiAlpha && hasJp) {
                 val m = MIXED_PREFIX_REGEX.matchEntire(src.trim())
                 if (m != null) {
-                    val prefix = m.groupValues[1].uppercase(Locale.ROOT)
-                    val rest = m.groupValues[2]
+                    val rawPrefix = m.groupValues[1]
+                    val prefix = rawPrefix.uppercase(Locale.ROOT)
+                    val rest = m.groupValues[2].trimStart()
                     val spelled = prefix.mapNotNull { letterToKatakana(it) }.joinToString("")
                     if (spelled.isNotEmpty()) result.add(spelled + rest)
+                    if (espeakReady && rawPrefix.length in 2..4 && prefix.any { it in "AEIOU" }) {
+                        val ipa = EspeakPhonemizer.nativeTextToIpa("en-gb", rawPrefix.lowercase(Locale.ROOT)).trim()
+                        if (ipa.isNotEmpty()) {
+                            val spokenPrefix = ipa.split(Regex("\\s+")).joinToString("") { ipaWordToKatakana(it) }
+                            if (spokenPrefix.length >= 2) result.add(spokenPrefix + rest)
+                        }
+                    }
                 }
                 continue
             }
@@ -122,6 +130,22 @@ class PhoneticKanaGenerator(context: Context) {
                         val kana = ipa.split(Regex("\\s+")).joinToString("") { ipaWordToKatakana(it) }
                         if (kana.length >= 2) result.add(kana)
                     }
+                }
+                // For multi-word names containing a 2..3 char ALL-CAPS token with a vowel (e.g. "OR Goods", "Fate/GO"),
+                // also generate the letter-by-letter acronym reading ("オーアールグッズ", "フェイトジーオー").
+                val hasShortCapsTok = toks.size >= 2 &&
+                    toks.any { it.length in 2..3 && it.all { c -> c in 'A'..'Z' } && it.any { c -> c in "AEIOU" } }
+                if (hasShortCapsTok) {
+                    val spelledParts = toks.map { t ->
+                        if (t.length in 2..3 && t.all { it in 'A'..'Z' }) {
+                            t.mapNotNull { letterToKatakana(it) }.joinToString("")
+                        } else {
+                            val ipa = EspeakPhonemizer.nativeTextToIpa("en-gb", t).trim()
+                            if (ipa.isNotEmpty()) ipa.split(Regex("\\s+")).joinToString("") { ipaWordToKatakana(it) } else ""
+                        }
+                    }
+                    val spelledJoined = spelledParts.joinToString("")
+                    if (spelledJoined.length >= 2) result.add(spelledJoined)
                 }
             }
         }
@@ -242,7 +266,7 @@ class PhoneticKanaGenerator(context: Context) {
             "ŋ" to mapOf('ア' to "ンガ", 'イ' to "ンギ", 'ウ' to "ング", 'エ' to "ンゲ", 'オ' to "ンゴ", 'ー' to "ング"),
             "h" to mapOf('ア' to "ハ", 'イ' to "ヒ", 'ウ' to "フ", 'エ' to "ヘ", 'オ' to "ホ", 'ヤ' to "ヒャ", 'ユ' to "ヒュ", 'ヨ' to "ヒョ", 'ー' to "ハ"),
             "f" to mapOf('ア' to "ファ", 'イ' to "フィ", 'ウ' to "フ", 'エ' to "フェ", 'オ' to "フォ", 'ヤ' to "フャ", 'ユ' to "フュ", 'ヨ' to "フョ", 'ー' to "フ"),
-            "v" to mapOf('ア' to "ヴァ", 'イ' to "ヴィ", 'ウ' to "ヴ", 'エ' to "ヴェ", 'オ' to "ヴォ", 'ー' to "ヴ"),
+            "v" to mapOf('ア' to "バ", 'イ' to "ビ", 'ウ' to "ブ", 'エ' to "ベ", 'オ' to "ボ", 'ー' to "ブ"),
             "b" to mapOf('ア' to "バ", 'イ' to "ビ", 'ウ' to "ブ", 'エ' to "ベ", 'オ' to "ボ", 'ヤ' to "ビャ", 'ユ' to "ビュ", 'ヨ' to "ビョ", 'ー' to "ブ"),
             "p" to mapOf('ア' to "パ", 'イ' to "ピ", 'ウ' to "プ", 'エ' to "ペ", 'オ' to "ポ", 'ヤ' to "ピャ", 'ユ' to "ピュ", 'ヨ' to "ピョ", 'ー' to "プ"),
             "m" to mapOf('ア' to "マ", 'イ' to "ミ", 'ウ' to "ム", 'エ' to "メ", 'オ' to "モ", 'ヤ' to "ミャ", 'ユ' to "ミュ", 'ヨ' to "ミョ", 'ー' to "ム"),
@@ -342,13 +366,33 @@ class PhoneticKanaGenerator(context: Context) {
                         }
                         out.append(base).append(vrest)
                     } else {
-                        val tail = tbl['ー']!!
-                        if ((cons == "k" || cons == "p" || cons == "t" || cons == "tʃ") &&
-                            out.isNotEmpty() && out.last() !in "ンーッ" && i == n
-                        ) {
-                            out.append('ッ').append(tail)
+                        // Word-final loanword clusters: -ts -> ツ (Sheets->シーツ), -dz -> ッズ/ズ (Goods->グッズ), -ks -> ックス (Docs->ドックス)
+                        if (cons == "t" && i + 1 == n && s[i] == 's') {
+                            out.append('ツ')
+                            i++
+                        } else if (cons == "d" && i + 1 == n && s[i] == 'z') {
+                            if (out.isNotEmpty() && out.last() !in "ンーッ") {
+                                out.append("ッズ")
+                            } else {
+                                out.append('ズ')
+                            }
+                            i++
+                        } else if (cons == "k" && i + 1 == n && s[i] == 's') {
+                            if (out.isNotEmpty() && out.last() !in "ンーッ") {
+                                out.append("ックス")
+                            } else {
+                                out.append("クス")
+                            }
+                            i++
                         } else {
-                            out.append(tail)
+                            val tail = tbl['ー']!!
+                            if ((cons == "k" || cons == "p" || cons == "t" || cons == "tʃ") &&
+                                out.isNotEmpty() && out.last() !in "ンーッ" && i == n
+                            ) {
+                                out.append('ッ').append(tail)
+                            } else {
+                                out.append(tail)
+                            }
                         }
                     }
                 } else if (vow != null) {
@@ -360,7 +404,7 @@ class PhoneticKanaGenerator(context: Context) {
             return out.toString().replace(Regex("ー{2,}"), "ー")
         }
 
-        private val MIXED_PREFIX_REGEX = Regex("^([A-Za-z]{1,3})([\\u3040-\\u30FF\\u4E00-\\u9FFF].*)$")
+        private val MIXED_PREFIX_REGEX = Regex("^([A-Za-z]{1,4})\\s*([\\u3040-\\u30FF\\u4E00-\\u9FFF].*)$")
         private val ROMAJI_EI_REGEX = Regex("([ケセテネヘメレゲゼデベペエ])イ")
         private val DIGIT_LETTER_REGEX = Regex("([0-9])([A-Za-z])")
         private val LETTER_DIGIT_REGEX = Regex("([A-Za-z])([0-9])")
