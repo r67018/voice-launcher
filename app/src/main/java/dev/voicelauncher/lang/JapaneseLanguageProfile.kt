@@ -78,17 +78,31 @@ class JapaneseLanguageProfile(context: Context) : LanguageProfile {
                 maxW += bare.length * 3.0
             } else {
                 val norm = AppCatalog.normalize(tok)
-                var w = 0.0
                 for (ch in norm) {
                     val code = ch.code
-                    w += when {
-                        ch in SMALL_KANA -> 0.5
-                        code in 0x3040..0x30FF || code in 0x4E00..0x9FFF -> 2.0
-                        else -> 1.0
+                    when {
+                        ch in SMALL_KANA -> {
+                            minW += 0.3
+                            maxW += 0.5
+                        }
+                        ch in SHORT_MORA_KANA -> {
+                            minW += 0.7
+                            maxW += 1.5
+                        }
+                        code in 0x3040..0x30FF -> {
+                            minW += 1.1
+                            maxW += 2.0
+                        }
+                        code in 0x4E00..0x9FFF -> {
+                            minW += 1.5
+                            maxW += 2.5
+                        }
+                        else -> {
+                            minW += 1.0
+                            maxW += 1.0
+                        }
                     }
                 }
-                minW += w
-                maxW += w
             }
         }
         return maxOf(minW, 1.0) to maxOf(maxW, 1.0)
@@ -116,6 +130,7 @@ class JapaneseLanguageProfile(context: Context) : LanguageProfile {
     companion object {
         private const val TAG = "JapaneseLangProfile"
         private const val SMALL_KANA = "っッゃゅょャュョぁぃぅぇぉァィゥェォ"
+        private const val SHORT_MORA_KANA = "んンー"
         private val TOKEN_SPLIT_REGEX = Regex("[\\s・\\-_/]+")
         private val KANJI_REGEX = Regex("[\\u4E00-\\u9FFF\\u3400-\\u4DBF]+")
 
