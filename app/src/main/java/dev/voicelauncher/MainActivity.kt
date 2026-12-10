@@ -914,6 +914,11 @@ class MainActivity : ComponentActivity() {
                     useVoiceCommunication = speakerActive,
                     onAudioBands = { bands -> voiceWaveView.updateLevels(bands) },
                     canEarlyFire = ::isSafeForEarlyFire,
+                    isSameApp = { a, b ->
+                        val pkgA = appMatcher.match(a, installedApps).app?.packageName
+                        val pkgB = appMatcher.match(b, installedApps).app?.packageName
+                        pkgA != null && pkgA == pkgB
+                    },
                 ).collect { spoken ->
                     handleUtterance(spoken)
                 }
@@ -992,7 +997,8 @@ class MainActivity : ComponentActivity() {
         }
 
         val (durGuardFailed, durDbg) = checkDurGuard(spoken, effectiveLogProb)
-        val lowMarginGuard = effectiveLogProb < LOW_MARGIN_LOG_PROB && effectiveMargin < LOW_MARGIN_THRESHOLD
+        val lowMarginGuard = (effectiveLogProb < LOW_MARGIN_LOG_PROB && effectiveMargin < LOW_MARGIN_THRESHOLD) ||
+            (effectiveMargin < 0.08f)
         if (effectiveLogProb < MIN_TRIE_LOG_PROB || durGuardFailed || lowMarginGuard) {
             if (durGuardFailed && effectiveLogProb >= MIN_TRIE_LOG_PROB) {
                 Log.d(TAG, "Dur/Len guard rejected '$spoken' (dur=${durMs.toInt()}ms, $durDbg, logp=${"%.2f".format(effectiveLogProb)})")

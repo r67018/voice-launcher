@@ -115,7 +115,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         val vadConfig = VadModelConfig(
             sileroVadModelConfig = SileroVadModelConfig(
                 model = vadModel.absolutePath,
-                threshold = 0.20f,
+                threshold = 0.15f,
                 minSilenceDuration = 0.14f,
                 minSpeechDuration = 0.05f,
                 windowSize = WINDOW_SIZE,
@@ -161,6 +161,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         useVoiceCommunication: Boolean = false,
         onAudioBands: (FloatArray) -> Unit = {},
         canEarlyFire: (String) -> Boolean = { false },
+        isSameApp: (String, String) -> Boolean = { _, _ -> false },
     ): Flow<SpeechResult> = flow {
         val activeEngine = requireNotNull(engine) { "TranscribeEngine not prepared" }
         val activeVad = requireNotNull(vad) { "VAD not prepared" }
@@ -265,12 +266,27 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 }
                 onAudioBands(bandLevels)
 
-                val samples = if (read == WINDOW_SIZE) floatBuffer else floatBuffer.copyOf(read)
+                // Noise-gated pre-VAD expander: 1.0x during silence/room-hum so VAD closes crisply,
+                // smoothly boosting up to 2.5x only when voice energy rises above ambient noiseFloor.
+                val vadGate = maxOf(noiseFloor * 1.35f, 0.0020f)
+                val vadGain = if (rms <= vadGate) {
+                    1.0f
+                } else {
+                    val excess = ((rms / vadGate) - 1.0f).coerceIn(0f, 1.5f)
+                    1.0f + excess
+                }
+                val vadSamples = if (vadGain > 1.01f) {
+                    FloatArray(read) { i -> (floatBuffer[i] * vadGain).coerceIn(-1f, 1f) }
+                } else if (read == WINDOW_SIZE) {
+                    floatBuffer
+                } else {
+                    floatBuffer.copyOf(read)
+                }
                 val readySegments = mutableListOf<Pair<FloatArray, FloatArray>>()
                 var vadSpeechNow = false
                 synchronized(vadLock) {
                     if (vad != null) {
-                        activeVad.acceptWaveform(samples)
+                        activeVad.acceptWaveform(vadSamples)
                         vadSpeechNow = activeVad.isSpeechDetected()
                         while (!activeVad.empty()) {
                             val seg = activeVad.front()
@@ -426,7 +442,8 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                         val waitT0 = System.currentTimeMillis()
                         val specOut = activeSpec.await()
                         val tr = specOut.tr
-                        if (tr.text.isNotEmpty() && tr.avgLogProb >= -1.10f && (tr.beamMargin >= 0.25f || tr.avgLogProb >= -0.65f)) {
+                        val sameAppTie = tr.nbest.size >= 2 && isSameApp(tr.nbest[0].first, tr.nbest[1].first)
+                        if (tr.text.isNotEmpty() && tr.avgLogProb >= -1.10f && (tr.beamMargin >= 0.25f || sameAppTie)) {
                             lastModelTouchMs = System.currentTimeMillis()
                             val waitMs = lastModelTouchMs - waitT0
                             val gainTag = if (specOut.gain > 1.05f) ", gain=${"%.1f".format(specOut.gain)}x" else ""
