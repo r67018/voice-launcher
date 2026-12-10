@@ -1504,11 +1504,11 @@ class MainActivity : ComponentActivity() {
             ).show()
             return
         }
-        val current = screenAgentController.findAgentModelFile()
-        val idx = models.indexOfFirst { it.name == current?.name }
+        val saved = screenAgentController.getSelectedModelName()
+        val idx = models.indexOfFirst { it.name == saved }.let { if (it >= 0) it else 0 }
         val next = models[(idx + 1) % models.size]
         screenAgentController.setSelectedModelName(next.name)
-        refreshModelSwitchLabel()
+        modelSwitchView.text = screenAgentController.formatModelDisplayName(next)
         modelSwitchView.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
     }
 

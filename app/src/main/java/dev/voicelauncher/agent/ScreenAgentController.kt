@@ -102,7 +102,7 @@ class ScreenAgentController(
 
     fun setSelectedModelName(name: String) {
         prefs.edit().putString(KEY_MODEL_NAME, name).apply()
-        unloadCachedEngine()
+        Thread { unloadCachedEngine() }.start()
     }
 
     fun findAgentModelFile(): File? {
