@@ -1003,7 +1003,8 @@ class MainActivity : ComponentActivity() {
         val (durGuardFailed, durDbg) = checkDurGuard(spoken, effectiveLogProb)
         val lowMarginGuard = (effectiveLogProb < LOW_MARGIN_LOG_PROB && effectiveMargin < LOW_MARGIN_THRESHOLD) ||
             (effectiveMargin < 0.08f)
-        if (effectiveLogProb < MIN_TRIE_LOG_PROB || durGuardFailed || lowMarginGuard) {
+        val minLogProbForMargin = if (effectiveMargin >= 1.50f) -1.85f else MIN_TRIE_LOG_PROB
+        if (effectiveLogProb < minLogProbForMargin || durGuardFailed || lowMarginGuard) {
             if (durGuardFailed && effectiveLogProb >= MIN_TRIE_LOG_PROB) {
                 Log.d(TAG, "Dur/Len guard rejected '$spoken' (dur=${durMs.toInt()}ms, $durDbg, logp=${"%.2f".format(effectiveLogProb)})")
             } else if (lowMarginGuard && effectiveLogProb >= MIN_TRIE_LOG_PROB) {
@@ -1104,21 +1105,19 @@ class MainActivity : ComponentActivity() {
                         }
                         return
                     }
-                    val trieApp = withContext(Dispatchers.Default) {
-                        appMatcher.match(spoken, installedApps).app
-                    }
+                    val trieApp = cachedMatch(spoken).app
                     val trieInIpaTop = trieApp != null &&
                         classified.candidates.any { it.packageName == trieApp.packageName }
                     val trieStrongMargin = trieApp != null &&
-                        result.beamMargin >= FUSION_STRONG_MARGIN &&
-                        result.avgLogProb >= FUSION_MIN_LOG_PROB
+                        effectiveMargin >= FUSION_STRONG_MARGIN &&
+                        effectiveLogProb >= FUSION_MIN_LOG_PROB
                     if (trieApp != null && !durGuardFailed && !lowMarginGuard && (trieInIpaTop || trieStrongMargin)) {
                         val superApps = findSuffixSuperstringApps(spoken, trieApp, installedApps)
                         if (superApps.isEmpty()) {
                             Log.d(
                                 TAG,
                                 "Trie-Phonetic fusion auto-launched ${trieApp.label} " +
-                                    "(inTop=$trieInIpaTop, logp=${"%.2f".format(result.avgLogProb)}, mgn=${"%.2f".format(result.beamMargin)})",
+                                    "(inTop=$trieInIpaTop, logp=${"%.2f".format(effectiveLogProb)}, mgn=${"%.2f".format(effectiveMargin)})",
                             )
                             launchApp(trieApp.packageName)
                             hideCandidatePicker()
@@ -1129,7 +1128,7 @@ class MainActivity : ComponentActivity() {
                     }
                     val nbestApps = result.nbest
                         .filter { it.second >= FUSION_MIN_LOG_PROB }
-                        .mapNotNull { appMatcher.match(it.first, installedApps).app }
+                        .mapNotNull { cachedMatch(it.first).app }
                     val pickerCandidates = if (nbestApps.isNotEmpty() && !durGuardFailed) {
                         (classified.candidates.take(MAX_PICKER_CANDIDATES - 1) + nbestApps + classified.candidates)
                             .distinctBy { it.packageName }

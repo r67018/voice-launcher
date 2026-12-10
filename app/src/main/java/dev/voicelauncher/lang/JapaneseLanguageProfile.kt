@@ -99,7 +99,7 @@ class JapaneseLanguageProfile(context: Context) : LanguageProfile {
                         }
                         else -> {
                             minW += 1.0
-                            maxW += 1.0
+                            maxW += 1.8
                         }
                     }
                 }
