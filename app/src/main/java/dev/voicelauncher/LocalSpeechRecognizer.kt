@@ -115,7 +115,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         val vadConfig = VadModelConfig(
             sileroVadModelConfig = SileroVadModelConfig(
                 model = vadModel.absolutePath,
-                threshold = 0.15f,
+                threshold = 0.12f,
                 minSilenceDuration = 0.14f,
                 minSpeechDuration = 0.05f,
                 windowSize = WINDOW_SIZE,
@@ -178,14 +178,21 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
             AudioFormat.ENCODING_PCM_16BIT,
         )
         val bufferSize = maxOf(minBuf, WINDOW_SIZE * 4)
+        // Use MIC when no speaker media is playing for full natural sensitivity to soft muttering ("ボソ声").
+        // Switch to VOICE_RECOGNITION + AEC only while speaker media is active to suppress playback echo.
+        val audioSource = if (useVoiceCommunication) {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        } else {
+            MediaRecorder.AudioSource.MIC
+        }
         val audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            audioSource,
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
             bufferSize,
         )
-        val aec = if (AcousticEchoCanceler.isAvailable()) {
+        val aec = if (useVoiceCommunication && AcousticEchoCanceler.isAvailable()) {
             runCatching {
                 AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply {
                     enabled = true
@@ -194,15 +201,19 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         } else {
             null
         }
-        Log.d(TAG, "AudioRecord source=VOICE_RECOGNITION (ducked=$useVoiceCommunication), AEC available=${AcousticEchoCanceler.isAvailable()}, enabled=${aec?.enabled == true}")
+        val srcName = if (useVoiceCommunication) "VOICE_RECOGNITION" else "MIC"
+        Log.d(TAG, "AudioRecord source=$srcName (ducked=$useVoiceCommunication), AEC available=${AcousticEchoCanceler.isAvailable()}, enabled=${aec?.enabled == true}")
 
         val shortBuffer = ShortArray(WINDOW_SIZE)
         val floatBuffer = FloatArray(WINDOW_SIZE)
+        val hpfBuffer = FloatArray(WINDOW_SIZE)
         val bandMags = FloatArray(BAND_FREQS.size)
         val bandLevels = FloatArray(BAND_FREQS.size)
         val ringBuf = FloatArray(HISTORY_SAMPLES)
         var totalWritten = 0L
-        var noiseFloor = 0.004f
+        var noiseFloor = 0.0025f
+        var hpfPrevX = 0f
+        var hpfPrevY = 0f
 
         val specScope = CoroutineScope(Dispatchers.Default + SupervisorJob())
         var speechActive = false
@@ -223,8 +234,14 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 for (i in 0 until read) {
                     val v = shortBuffer[i] / 32768.0f
                     floatBuffer[i] = v
-                    sumSq += (v * v).toDouble()
                     ringBuf[((totalWritten + i) % HISTORY_SAMPLES).toInt()] = v
+                    // Continuous 1st-order ~80Hz HPF for RMS & VAD: removes AC hum / handling rumble
+                    // without touching clean raw PCM in ringBuf.
+                    val y = 0.9695f * (hpfPrevY + v - hpfPrevX)
+                    hpfPrevX = v
+                    hpfPrevY = y
+                    hpfBuffer[i] = y
+                    sumSq += (y * y).toDouble()
                 }
                 totalWritten += read
 
@@ -232,13 +249,13 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 // Track ambient noise floor gently so quiet rooms and noisy rooms both settle to crisp dots
                 noiseFloor = if (rms < noiseFloor) {
                     noiseFloor * 0.90f + rms * 0.10f
-                } else if (rms < noiseFloor * 1.8f) {
+                } else if (rms < noiseFloor * 1.6f) {
                     noiseFloor * 0.985f + rms * 0.015f
                 } else {
                     noiseFloor
-                }.coerceIn(0.0015f, 0.015f)
+                }.coerceIn(0.0006f, 0.015f)
 
-                val gate = maxOf(noiseFloor * 1.9f, 0.0035f)
+                val gate = maxOf(noiseFloor * 1.7f, 0.0018f)
                 if (rms <= gate) {
                     bandLevels.fill(0f)
                 } else {
@@ -250,7 +267,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                         var s1 = 0f
                         var s2 = 0f
                         for (i in 0 until read) {
-                            val s0 = floatBuffer[i] + coeff * s1 - s2
+                            val s0 = hpfBuffer[i] + coeff * s1 - s2
                             s2 = s1
                             s1 = s0
                         }
@@ -266,21 +283,24 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 }
                 onAudioBands(bandLevels)
 
-                // Noise-gated pre-VAD expander: 1.0x during silence/room-hum so VAD closes crisply,
-                // smoothly boosting up to 2.5x only when voice energy rises above ambient noiseFloor.
-                val vadGate = maxOf(noiseFloor * 1.35f, 0.0020f)
+                // Noise-gated pre-VAD expander on HPF'd audio:
+                // - 1.0x during silence/room-hum so Silero VAD closes crisply (zero 3s hangs)
+                // - Boosts soft muttering ("ボソ声") smoothly up to 6.0x (targeting RMS ~0.045)
+                //   so Silero VAD catches quiet whispers from the very first consonant.
+                val vadGate = maxOf(noiseFloor * 1.30f, 0.0012f)
                 val vadGain = if (rms <= vadGate) {
                     1.0f
                 } else {
-                    val excess = ((rms / vadGate) - 1.0f).coerceIn(0f, 1.5f)
-                    1.0f + excess
+                    val targetGain = (0.045f / rms).coerceIn(1.0f, 6.0f)
+                    val ramp = ((rms / vadGate) - 1.0f).coerceIn(0f, 1.0f)
+                    1.0f + (targetGain - 1.0f) * ramp
                 }
-                val vadSamples = if (vadGain > 1.01f) {
-                    FloatArray(read) { i -> (floatBuffer[i] * vadGain).coerceIn(-1f, 1f) }
+                val vadSamples = if (vadGain > 1.02f) {
+                    FloatArray(read) { i -> (hpfBuffer[i] * vadGain).coerceIn(-1f, 1f) }
                 } else if (read == WINDOW_SIZE) {
-                    floatBuffer
+                    hpfBuffer
                 } else {
-                    floatBuffer.copyOf(read)
+                    hpfBuffer.copyOf(read)
                 }
                 val readySegments = mutableListOf<Pair<FloatArray, FloatArray>>()
                 var vadSpeechNow = false
@@ -338,7 +358,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                             specInvalidated = false
                         }
 
-                        val voiceRmsThreshold = maxOf(noiseFloor * 1.45f, 0.0022f)
+                        val voiceRmsThreshold = maxOf(noiseFloor * 1.35f, 0.0014f)
                         if (rms > voiceRmsThreshold) {
                             lastVoiceSample = totalWritten
                             if (specJob != null && totalWritten > specEndSample) {
@@ -507,8 +527,8 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
             if (a > peak) peak = a
         }
         // Only boost genuinely quiet speech (leave pure silence and normal/loud speech untouched).
-        if (peak < 0.008f || peak >= 0.45f) return 1.0f
-        val gain = (0.50f / peak).coerceAtMost(8.0f)
+        if (peak < 0.003f || peak >= 0.45f) return 1.0f
+        val gain = (0.50f / peak).coerceAtMost(16.0f)
         for (i in padded.indices) {
             padded[i] = (padded[i] * gain).coerceIn(-0.99f, 0.99f)
         }
