@@ -972,13 +972,32 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        // Compute app-level margin so multiple spellings of the SAME app (e.g. "Line" vs "ライン" vs "LINE")
+        // count as unanimous agreement rather than collapsing beamMargin to ~0.05.
+        val effectiveMargin = run {
+            val topPkg = appMatcher.match(spoken, installedApps).app?.packageName
+            if (topPkg == null || result.nbest.size < 2) {
+                result.beamMargin
+            } else {
+                val bestOtherLp = result.nbest
+                    .filter { (candText, _) -> appMatcher.match(candText, installedApps).app?.packageName != topPkg }
+                    .maxOfOrNull { it.second }
+                if (bestOtherLp != null) {
+                    maxOf(result.beamMargin, effectiveLogProb - bestOtherLp)
+                } else {
+                    // All top N-Best beams resolve to the exact same app!
+                    maxOf(result.beamMargin, 2.0f)
+                }
+            }
+        }
+
         val (durGuardFailed, durDbg) = checkDurGuard(spoken, effectiveLogProb)
-        val lowMarginGuard = effectiveLogProb < LOW_MARGIN_LOG_PROB && result.beamMargin < LOW_MARGIN_THRESHOLD
+        val lowMarginGuard = effectiveLogProb < LOW_MARGIN_LOG_PROB && effectiveMargin < LOW_MARGIN_THRESHOLD
         if (effectiveLogProb < MIN_TRIE_LOG_PROB || durGuardFailed || lowMarginGuard) {
             if (durGuardFailed && effectiveLogProb >= MIN_TRIE_LOG_PROB) {
                 Log.d(TAG, "Dur/Len guard rejected '$spoken' (dur=${durMs.toInt()}ms, $durDbg, logp=${"%.2f".format(effectiveLogProb)})")
             } else if (lowMarginGuard && effectiveLogProb >= MIN_TRIE_LOG_PROB) {
-                Log.d(TAG, "Low-margin guard rejected '$spoken' (logp=${"%.2f".format(effectiveLogProb)}, mgn=${"%.2f".format(result.beamMargin)})")
+                Log.d(TAG, "Low-margin guard rejected '$spoken' (logp=${"%.2f".format(effectiveLogProb)}, mgn=${"%.2f".format(effectiveMargin)})")
             }
             val pcm = result.samples
             if (pcm != null) {

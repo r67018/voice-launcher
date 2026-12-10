@@ -265,18 +265,12 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 }
                 onAudioBands(bandLevels)
 
-                // Adaptive pre-VAD gain (1.0x–4.0x) so soft speech on low-gain VOICE_RECOGNITION mics
-                // triggers Silero VAD cleanly without clipping soft onsets (e.g. "LINE"/"ライン"),
-                // while noisy rooms stay at 1.0x. ASR still reads clean un-boosted PCM from ringBuf.
-                val vadGain = (0.012f / maxOf(noiseFloor, 0.002f)).coerceIn(1.0f, 4.0f)
-                val vadSamples = FloatArray(read) { i ->
-                    (floatBuffer[i] * vadGain).coerceIn(-1f, 1f)
-                }
+                val samples = if (read == WINDOW_SIZE) floatBuffer else floatBuffer.copyOf(read)
                 val readySegments = mutableListOf<Pair<FloatArray, FloatArray>>()
                 var vadSpeechNow = false
                 synchronized(vadLock) {
                     if (vad != null) {
-                        activeVad.acceptWaveform(vadSamples)
+                        activeVad.acceptWaveform(samples)
                         vadSpeechNow = activeVad.isSpeechDetected()
                         while (!activeVad.empty()) {
                             val seg = activeVad.front()
@@ -432,7 +426,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                         val waitT0 = System.currentTimeMillis()
                         val specOut = activeSpec.await()
                         val tr = specOut.tr
-                        if (tr.text.isNotEmpty() && tr.avgLogProb >= -1.10f && tr.beamMargin >= 0.25f) {
+                        if (tr.text.isNotEmpty() && tr.avgLogProb >= -1.10f && (tr.beamMargin >= 0.25f || tr.avgLogProb >= -0.65f)) {
                             lastModelTouchMs = System.currentTimeMillis()
                             val waitMs = lastModelTouchMs - waitT0
                             val gainTag = if (specOut.gain > 1.05f) ", gain=${"%.1f".format(specOut.gain)}x" else ""
