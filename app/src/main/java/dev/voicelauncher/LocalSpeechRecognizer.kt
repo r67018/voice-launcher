@@ -305,14 +305,16 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                         specInvalidated = false
                     } else if (speechActive && !vadSpeechNow) {
                         speechActive = false
-                        if (specJob != null) {
+                        val curSpec = specJob
+                        if (curSpec != null) {
                             specInvalidated = true
-                            if (specJob?.isCompleted == true) specJob = null
+                            if (curSpec.isCompleted) specJob = null
                         }
                     }
 
                     if (speechActive) {
-                        if (rms > gate * 1.15f) {
+                        val voiceRmsThreshold = maxOf(noiseFloor * 1.45f, 0.0022f)
+                        if (rms > voiceRmsThreshold) {
                             lastVoiceSample = totalWritten
                             if (specJob != null && totalWritten > specEndSample) {
                                 specInvalidated = true
@@ -320,14 +322,14 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                         } else if (
                             specJob == null &&
                             !recordOnly &&
-                            (lastVoiceSample - speechStartSample) >= 2560L &&
+                            (lastVoiceSample - speechStartSample) >= 1536L &&
                             (totalWritten - lastVoiceSample) >= 2L * WINDOW_SIZE
                         ) {
                             val oldestAvail = maxOf(0L, totalWritten - HISTORY_SAMPLES)
                             val segStart = maxOf(oldestAvail, speechStartSample)
-                            val segEnd = minOf(totalWritten, lastVoiceSample + WINDOW_SIZE)
+                            val segEnd = minOf(totalWritten, lastVoiceSample + 2L * WINDOW_SIZE)
                             val segLen = (segEnd - segStart).toInt()
-                            if (segLen >= 2560) {
+                            if (segLen >= 1536) {
                                 val preStart = maxOf(oldestAvail, segStart - PRE_ROLL_SAMPLES)
                                 val preLen = (segStart - preStart).coerceIn(0L, PRE_ROLL_SAMPLES.toLong()).toInt()
                                 val padded = FloatArray(PAD_SAMPLES + preLen + segLen + PAD_SAMPLES)
@@ -370,7 +372,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     specJob = null
                     specInvalidated = false
 
-                    if (canUseSpec && activeSpec != null) {
+                    if (canUseSpec) {
                         val waitT0 = System.currentTimeMillis()
                         val specOut = activeSpec.await()
                         lastModelTouchMs = System.currentTimeMillis()
