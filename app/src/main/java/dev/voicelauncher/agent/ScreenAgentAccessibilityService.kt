@@ -270,6 +270,17 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
             return false
         }
 
+        fun hasInteractiveDescendant(node: AccessibilityNodeInfo, depth: Int = 0): Boolean {
+            if (depth > 5) return false
+            for (i in 0 until node.childCount) {
+                val c = node.getChild(i) ?: continue
+                if (!c.isVisibleToUser) continue
+                if ((c.isClickable && !c.isCheckable) || isEditableNode(c)) return true
+                if (hasInteractiveDescendant(c, depth + 1)) return true
+            }
+            return false
+        }
+
         fun walk(node: AccessibilityNodeInfo) {
             if (raw.size >= 220) return
             if (!node.isVisibleToUser) return
@@ -285,7 +296,18 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
             val isCheck = node.isCheckable
             val inNavBar = rect.bottom >= bottomBarY || rect.top <= topBarY
 
-            // Merge clickable row containers (like Settings list items with title + Switch)
+            // If this clickable container wraps nested clickable/editable children (e.g. a bottom
+            // sheet/nav bar container), skip merging it and recurse so each real button/tab gets
+            // its own accurate bounds and ID.
+            if (isClick && !isEdit && !isCheck && hasInteractiveDescendant(node)) {
+                for (i in 0 until node.childCount) {
+                    val c = node.getChild(i) ?: continue
+                    walk(c)
+                }
+                return
+            }
+
+            // Merge clickable leaf row containers (like Settings list items with title + Switch)
             // into a single clean element so small LLMs see the label and ON/OFF state together.
             if (isClick || isEdit || isCheck) {
                 val texts = mutableListOf<String>()
@@ -318,13 +340,7 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
                             ),
                         )
                     }
-                    // Don't recurse into already-merged leaf row containers unless it has multiple clickable children
-                    var clickableChildren = 0
-                    for (i in 0 until node.childCount) {
-                        val c = node.getChild(i) ?: continue
-                        if (c.isClickable && !c.isCheckable) clickableChildren++
-                    }
-                    if (clickableChildren <= 1) return
+                    return
                 }
             } else {
                 // Non-clickable visible text (headings, dialog messages)
