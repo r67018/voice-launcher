@@ -2,12 +2,22 @@ package dev.voicelauncher.agent
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Color
 import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.LinearLayout
+import android.widget.TextView
 
 data class ScreenElement(
     val id: Int,
@@ -45,6 +55,11 @@ data class ScreenSnapshot(
 
 class ScreenAgentAccessibilityService : AccessibilityService() {
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var overlayView: View? = null
+    private var overlayStatusText: TextView? = null
+    private var onStopCallback: (() -> Unit)? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instance = this
@@ -60,8 +75,125 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        hideAgentOverlay()
         if (instance === this) instance = null
         super.onDestroy()
+    }
+
+    fun showAgentOverlay(status: String, onStop: () -> Unit) {
+        onStopCallback = onStop
+        mainHandler.post {
+            val existing = overlayStatusText
+            if (overlayView != null && existing != null) {
+                existing.text = status
+                return@post
+            }
+            val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return@post
+            val density = resources.displayMetrics.density
+
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#00E5FF"))
+                }
+            }
+            val textView = TextView(this).apply {
+                text = status
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                maxLines = 1
+                ellipsize = android.text.TextUtils.TruncateAt.END
+            }
+            val stopBtn = TextView(this).apply {
+                text = "停止"
+                textSize = 12f
+                setTextColor(Color.parseColor("#FF8A80"))
+                setPadding(
+                    (10 * density).toInt(),
+                    (4 * density).toInt(),
+                    (10 * density).toInt(),
+                    (4 * density).toInt(),
+                )
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 12 * density
+                    setColor(Color.argb(55, 255, 82, 82))
+                }
+                setOnClickListener {
+                    onStopCallback?.invoke()
+                }
+            }
+
+            val pill = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(
+                    (14 * density).toInt(),
+                    (8 * density).toInt(),
+                    (10 * density).toInt(),
+                    (8 * density).toInt(),
+                )
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 24 * density
+                    setColor(Color.argb(225, 18, 22, 28))
+                    setStroke((1.5f * density).toInt(), Color.argb(180, 0, 229, 255))
+                }
+                elevation = 8 * density
+                addView(
+                    dot,
+                    LinearLayout.LayoutParams((8 * density).toInt(), (8 * density).toInt()).apply {
+                        marginEnd = (8 * density).toInt()
+                    },
+                )
+                addView(
+                    textView,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginEnd = (10 * density).toInt()
+                    },
+                )
+                addView(stopBtn)
+            }
+
+            val lp = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = (44 * density).toInt()
+                width = (resources.displayMetrics.widthPixels * 0.88f).toInt()
+            }
+
+            runCatching {
+                wm.addView(pill, lp)
+                overlayView = pill
+                overlayStatusText = textView
+            }.onFailure {
+                Log.e(TAG, "Failed to attach agent overlay", it)
+            }
+        }
+    }
+
+    fun updateAgentOverlay(status: String) {
+        mainHandler.post {
+            overlayStatusText?.text = status
+        }
+    }
+
+    fun hideAgentOverlay() {
+        onStopCallback = null
+        mainHandler.post {
+            val view = overlayView ?: return@post
+            overlayView = null
+            overlayStatusText = null
+            val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return@post
+            runCatching { wm.removeView(view) }
+        }
     }
 
     fun captureSnapshot(maxElements: Int = 55): ScreenSnapshot? {

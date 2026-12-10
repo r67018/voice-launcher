@@ -1566,11 +1566,18 @@ class MainActivity : ComponentActivity() {
 
     private fun runScreenAgent(prompt: String) {
         agentJob?.cancel()
+        val modelLabel = screenAgentController.formatModelDisplayName(screenAgentController.findAgentModelFile())
         agentJob = agentScope.launch {
+            val a11y = ScreenAgentAccessibilityService.instance
+            a11y?.showAgentOverlay("$modelLabel · 準備中…") {
+                agentJob?.cancel()
+            }
             try {
-                updateStatus("準備中…")
+                updateStatus("$modelLabel · 準備中…")
                 val result = screenAgentController.runGoal(prompt) { stepStatus ->
-                    runOnUiThread { updateStatus(stepStatus) }
+                    val label = "$modelLabel · $stepStatus"
+                    a11y?.updateAgentOverlay(label)
+                    runOnUiThread { updateStatus(label) }
                 }
                 updateStatus("")
                 android.widget.Toast.makeText(
@@ -1580,6 +1587,11 @@ class MainActivity : ComponentActivity() {
                 ).show()
             } catch (e: CancellationException) {
                 updateStatus("")
+                android.widget.Toast.makeText(
+                    applicationContext,
+                    "操作を停止しました",
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
                 throw e
             } catch (t: Throwable) {
                 Log.e(TAG, "ScreenAgent failed", t)
@@ -1589,6 +1601,8 @@ class MainActivity : ComponentActivity() {
                     "エラー: ${t.message}",
                     android.widget.Toast.LENGTH_SHORT,
                 ).show()
+            } finally {
+                a11y?.hideAgentOverlay()
             }
         }
     }
