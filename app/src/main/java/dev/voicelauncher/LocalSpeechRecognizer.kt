@@ -302,7 +302,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                 if (readySegments.isEmpty()) {
                     if (!speechActive && vadSpeechNow) {
                         speechActive = true
-                        speechStartSample = maxOf(0L, totalWritten - WINDOW_SIZE * 2L)
+                        speechStartSample = maxOf(0L, totalWritten - WINDOW_SIZE * 4L)
                         lastVoiceSample = totalWritten
                         specInvalidated = false
                     } else if (speechActive && !vadSpeechNow) {
@@ -418,27 +418,25 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     val activeSpec = specJob
                     val canUseSpec = activeSpec != null &&
                         !specInvalidated &&
-                        abs(segSamples.size - specSegLen) <= WINDOW_SIZE * 5
+                        abs(segSamples.size - specSegLen) <= WINDOW_SIZE * 2
                     specJob = null
                     specInvalidated = false
 
                     if (canUseSpec) {
                         val waitT0 = System.currentTimeMillis()
                         val specOut = activeSpec.await()
-                        lastModelTouchMs = System.currentTimeMillis()
-                        val waitMs = lastModelTouchMs - waitT0
                         val tr = specOut.tr
-                        val gainTag = if (specOut.gain > 1.05f) ", gain=${"%.1f".format(specOut.gain)}x" else ""
-                        val msg = "Cohere2Nano-FastTrie [SPEC] (wait=${waitMs}ms, asr=${specOut.elapsedMs}ms, lang=${specOut.lang ?: "auto"}, logp=${"%.2f".format(tr.avgLogProb)}, mgn=${"%.2f".format(tr.beamMargin)}$gainTag, ${specOut.segSamplesCount}+pre${specOut.preRollCount} samples): '${tr.text}'"
-                        Log.d(TAG, msg)
-                        runCatching { logFile.appendText("${System.currentTimeMillis()} $msg\n") }
-                        if (tr.text.isNotEmpty()) {
+                        if (tr.text.isNotEmpty() && tr.avgLogProb >= -1.10f && tr.beamMargin >= 0.25f) {
+                            lastModelTouchMs = System.currentTimeMillis()
+                            val waitMs = lastModelTouchMs - waitT0
+                            val gainTag = if (specOut.gain > 1.05f) ", gain=${"%.1f".format(specOut.gain)}x" else ""
+                            val msg = "Cohere2Nano-FastTrie [SPEC] (wait=${waitMs}ms, asr=${specOut.elapsedMs}ms, lang=${specOut.lang ?: "auto"}, logp=${"%.2f".format(tr.avgLogProb)}, mgn=${"%.2f".format(tr.beamMargin)}$gainTag, ${specOut.segSamplesCount}+pre${specOut.preRollCount} samples): '${tr.text}'"
+                            Log.d(TAG, msg)
+                            runCatching { logFile.appendText("${System.currentTimeMillis()} $msg\n") }
                             emit(SpeechResult(tr.text, tr.avgLogProb, specOut.padded, segDurMs, tr.beamMargin, tr.nbest))
+                            continue
                         }
-                        continue
-                    }
-
-                    if (activeSpec != null) {
+                    } else if (activeSpec != null) {
                         runCatching { activeSpec.join() }
                     }
 
