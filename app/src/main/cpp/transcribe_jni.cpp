@@ -16,6 +16,9 @@ TRANSCRIBE_API int transcribe_cohere_v2_set_candidates(struct transcribe_session
                                                        int                         n_candidates);
 TRANSCRIBE_API float transcribe_cohere_v2_last_avg_logp(const struct transcribe_session * session);
 TRANSCRIBE_API float transcribe_cohere_v2_last_beam_margin(const struct transcribe_session * session);
+TRANSCRIBE_API int transcribe_cohere_v2_last_nbest_count(const struct transcribe_session * session);
+TRANSCRIBE_API const char * transcribe_cohere_v2_last_nbest_text(const struct transcribe_session * session, int index);
+TRANSCRIBE_API float transcribe_cohere_v2_last_nbest_avg_logp(const struct transcribe_session * session, int index);
 TRANSCRIBE_API int transcribe_sensevoice_set_candidates(struct transcribe_session * session,
                                                         const char * const *        candidates,
                                                         int                         n_candidates);
@@ -232,6 +235,32 @@ Java_dev_voicelauncher_TranscribeEngine_nativeLastBeamMargin(
     auto * session = reinterpret_cast<struct transcribe_session *>(handle);
     if (!session || is_sensevoice(session)) return 0.0f;
     return transcribe_cohere_v2_last_beam_margin(session);
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_dev_voicelauncher_TranscribeEngine_nativeLastNBest(
+        JNIEnv * env,
+        jobject /*thiz*/,
+        jlong handle) {
+    jclass strCls = env->FindClass("java/lang/String");
+    auto * session = reinterpret_cast<struct transcribe_session *>(handle);
+    if (!session || is_sensevoice(session)) {
+        return env->NewObjectArray(0, strCls, nullptr);
+    }
+    int n = transcribe_cohere_v2_last_nbest_count(session);
+    if (n < 0) n = 0;
+    jobjectArray arr = env->NewObjectArray(n, strCls, nullptr);
+    for (int i = 0; i < n; ++i) {
+        const char * txt = transcribe_cohere_v2_last_nbest_text(session, i);
+        float lp = transcribe_cohere_v2_last_nbest_avg_logp(session, i);
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "\t%.4f", lp);
+        std::string entry = (txt ? txt : "") + std::string(buf);
+        jstring jEntry = env->NewStringUTF(entry.c_str());
+        env->SetObjectArrayElement(arr, i, jEntry);
+        env->DeleteLocalRef(jEntry);
+    }
+    return arr;
 }
 
 JNIEXPORT void JNICALL

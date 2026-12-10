@@ -28,6 +28,7 @@ data class SpeechResult(
     val samples: FloatArray? = null,
     val speechDurMs: Double = 0.0,
     val beamMargin: Float = 0f,
+    val nbest: List<Pair<String, Float>> = emptyList(),
 )
 
 class LocalSpeechRecognizer(context: Context) : Closeable {
@@ -253,7 +254,10 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     segSamples.copyInto(padded, destinationOffset = PAD_SAMPLES + preRoll.size)
                     val gain = normalizeQuietSpeech(padded, PAD_SAMPLES + preRoll.size, segSamples.size)
                     val lang = language
-                    val (text, avgLogProb, beamMargin) = activeEngine.transcribe(padded, language = lang)
+                    val tr = activeEngine.transcribe(padded, language = lang)
+                    val text = tr.text
+                    val avgLogProb = tr.avgLogProb
+                    val beamMargin = tr.beamMargin
                     lastModelTouchMs = System.currentTimeMillis()
                     val elapsed = lastModelTouchMs - t0
                     val gainTag = if (gain > 1.05f) ", gain=${"%.1f".format(gain)}x" else ""
@@ -261,7 +265,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     Log.d(TAG, msg)
                     runCatching { logFile.appendText("${System.currentTimeMillis()} $msg\n") }
                     if (text.isNotEmpty()) {
-                        emit(SpeechResult(text, avgLogProb, padded, segDurMs, beamMargin))
+                        emit(SpeechResult(text, avgLogProb, padded, segDurMs, beamMargin, tr.nbest))
                     }
                 }
             }
@@ -273,6 +277,19 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
     }.flowOn(Dispatchers.Default)
 
     private fun normalizeQuietSpeech(padded: FloatArray, speechOffset: Int, speechLen: Int): Float {
+        // 1st-order ~80Hz high-pass filter at 16kHz (RC/(RC+dt)=0.9695): strips DC offset & handling rumble
+        // before peak measurement and gain amplification (<0.1ms).
+        if (padded.isNotEmpty()) {
+            var prevX = padded[0]
+            var prevY = 0f
+            for (i in padded.indices) {
+                val x = padded[i]
+                val y = 0.9695f * (prevY + x - prevX)
+                padded[i] = y
+                prevX = x
+                prevY = y
+            }
+        }
         var peak = 0f
         val end = minOf(padded.size, speechOffset + speechLen)
         for (i in speechOffset until end) {

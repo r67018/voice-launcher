@@ -19,6 +19,9 @@ TRANSCRIBE_API int transcribe_cohere_v2_set_candidates(struct transcribe_session
 TRANSCRIBE_API float transcribe_cohere_v2_last_avg_logp(const struct transcribe_session * session);
 TRANSCRIBE_API float transcribe_cohere_v2_last_beam_margin(const struct transcribe_session * session);
 TRANSCRIBE_API float transcribe_cohere_v2_last_min_tok_logp(const struct transcribe_session * session);
+TRANSCRIBE_API int transcribe_cohere_v2_last_nbest_count(const struct transcribe_session * session);
+TRANSCRIBE_API const char * transcribe_cohere_v2_last_nbest_text(const struct transcribe_session * session, int index);
+TRANSCRIBE_API float transcribe_cohere_v2_last_nbest_avg_logp(const struct transcribe_session * session, int index);
 TRANSCRIBE_API int transcribe_sensevoice_set_candidates(struct transcribe_session * session,
                                                         const char * const *        candidates,
                                                         int                         n_candidates);
@@ -86,6 +89,7 @@ int main(int argc, char ** argv) {
     int         threads    = 8;
     int         limit      = 0;
     bool        use_trie   = true;
+    bool        use_hpf    = false;
     bool        verbose    = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -98,6 +102,7 @@ int main(int argc, char ** argv) {
         else if (a == "--threads" && i + 1 < argc) threads = std::stoi(argv[++i]);
         else if (a == "--limit" && i + 1 < argc) limit = std::stoi(argv[++i]);
         else if (a == "--no-trie") use_trie = false;
+        else if (a == "--hpf") use_hpf = true;
         else if (a == "--verbose") verbose = true;
     }
 
@@ -181,12 +186,25 @@ int main(int argc, char ** argv) {
     }
 
     int ok = 0;
+    int ok_top3 = 0;
     std::vector<double> times;
     for (const auto & it : items) {
         std::vector<float> pcm;
         if (!load_wav_16k(data_dir + "/recordings/" + it.wav, pcm)) {
             std::printf("[ERR ] %s failed to read\n", it.wav.c_str());
             continue;
+        }
+        if (use_hpf && !pcm.empty()) {
+            // 1st-order ~80Hz high-pass filter at 16kHz (RC = 1 / (2*pi*80), a = RC / (RC + dt) = 0.9695)
+            float prev_x = pcm[0];
+            float prev_y = 0.0f;
+            for (size_t i = 0; i < pcm.size(); ++i) {
+                float x = pcm[i];
+                float y = 0.9695f * (prev_y + x - prev_x);
+                pcm[i] = y;
+                prev_x = x;
+                prev_y = y;
+            }
         }
         std::vector<float> padded(pcm.size() + static_cast<size_t>(pad) * 2, 0.0f);
         std::copy(pcm.begin(), pcm.end(), padded.begin() + pad);
@@ -217,11 +235,31 @@ int main(int argc, char ** argv) {
         bool hit = (matched_pkg == it.pkg);
         if (hit) ++ok;
 
-        std::printf("[%s] %s (%4.0fms, dur=%4dms, logp=%5.2f, mgn=%4.2f, minlp=%6.2f) exp='%s' got='%s'%s\n",
+        bool hit3 = hit;
+        std::string nbest_dbg;
+        if (!is_sv) {
+            int nb = transcribe_cohere_v2_last_nbest_count(session);
+            for (int k = 0; k < nb; ++k) {
+                std::string nt = transcribe_cohere_v2_last_nbest_text(session, k);
+                float nlp = transcribe_cohere_v2_last_nbest_avg_logp(session, k);
+                auto nit = key_to_pkg.find(normalize_key(nt));
+                if (nit != key_to_pkg.end() && nit->second == it.pkg) hit3 = true;
+                if (!hit) {
+                    char b[64];
+                    std::snprintf(b, sizeof(b), "%.2f", nlp);
+                    if (k > 0) nbest_dbg += ", ";
+                    nbest_dbg += "'" + nt + "'=" + b;
+                }
+            }
+        }
+        if (hit3) ++ok_top3;
+
+        std::printf("[%s] %s (%4.0fms, dur=%4dms, logp=%5.2f, mgn=%4.2f, minlp=%6.2f) exp='%s' got='%s'%s%s\n",
                     hit ? " OK " : "MISS",
                     it.wav.c_str(), ms, dur_ms, logp, margin, minlp,
                     it.label.c_str(), text.c_str(),
-                    (!hit && !matched_pkg.empty()) ? (" -> " + pkg_to_label[matched_pkg]).c_str() : "");
+                    (!hit && !matched_pkg.empty()) ? (" -> " + pkg_to_label[matched_pkg]).c_str() : "",
+                    (!hit && !nbest_dbg.empty()) ? (" | top3=[" + nbest_dbg + "]").c_str() : "");
     }
 
     double sum = 0.0;
@@ -229,8 +267,9 @@ int main(int argc, char ** argv) {
     std::sort(times.begin(), times.end());
     double med = times.empty() ? 0.0 : times[times.size() / 2];
     double p95 = times.empty() ? 0.0 : times[(times.size() * 95) / 100];
-    std::printf("\n=== SUMMARY: %d / %zu (%.1f%%) | avg=%.0fms med=%.0fms p95=%.0fms ===\n",
+    std::printf("\n=== SUMMARY: %d / %zu (%.1f%%) | top3=%d/%zu (%.1f%%) | avg=%.0fms med=%.0fms p95=%.0fms ===\n",
                 ok, items.size(), items.empty() ? 0.0 : (100.0 * ok / items.size()),
+                ok_top3, items.size(), items.empty() ? 0.0 : (100.0 * ok_top3 / items.size()),
                 times.empty() ? 0.0 : (sum / times.size()), med, p95);
 
     transcribe_session_free(session);

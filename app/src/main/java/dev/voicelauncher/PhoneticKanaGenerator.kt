@@ -11,7 +11,7 @@ import java.util.Locale
  * cached on disk so repeated app loads cost <1ms and inference costs 0ms extra.
  */
 class PhoneticKanaGenerator(context: Context) {
-    private val cacheFile = File(context.filesDir, "app_kana_v2.cache")
+    private val cacheFile = File(context.filesDir, "app_kana_v3.cache")
     private val cache = mutableMapOf<String, List<String>>()
     private var cacheLoaded = false
 
@@ -60,8 +60,23 @@ class PhoneticKanaGenerator(context: Context) {
         val result = linkedSetOf<String>()
         val sources = (listOf(app.label) + app.aliases).distinct()
         for (src in sources) {
-            if (src.isEmpty() || !src.all { it.code < 128 }) continue
-            if (!src.any { it.isLetter() }) continue
+            if (src.isEmpty()) continue
+            val hasAsciiAlpha = src.any { it in 'A'..'Z' || it in 'a'..'z' }
+            val hasJp = src.any { it in '\u3040'..'\u30FF' || it in '\u4E00'..'\u9FFF' }
+
+            // Mixed ASCII + Japanese leading 1..3 letter prefix (e.g. Vポイント -> ブイポイント, d払い -> ディー払い)
+            if (hasAsciiAlpha && hasJp) {
+                val m = MIXED_PREFIX_REGEX.matchEntire(src.trim())
+                if (m != null) {
+                    val prefix = m.groupValues[1].uppercase(Locale.ROOT)
+                    val rest = m.groupValues[2]
+                    val spelled = prefix.mapNotNull { letterToKatakana(it) }.joinToString("")
+                    if (spelled.isNotEmpty()) result.add(spelled + rest)
+                }
+                continue
+            }
+
+            if (!src.all { it.code < 128 } || !hasAsciiAlpha) continue
 
             // 0) Universal English alphabet -> Katakana reading for 2..4 char ALL-CAPS acronyms (ANA -> エーエヌエー, JR -> ジェイアール, etc.)
             val trimmed = src.trim()
@@ -70,26 +85,31 @@ class PhoneticKanaGenerator(context: Context) {
                 if (spelled.length >= 2) result.add(spelled)
             }
 
-            // 1) Universal Romaji -> Katakana (strict syllable match; catches Osaifu-Keitai, Mochita, Twinte, etc.)
+            // 1) Universal Romaji -> Katakana (+ ei -> エー long-vowel variant: Osaifu-Keitai -> オサイフケータイ)
             val rmParts = src.trim().split(Regex("[\\s\\-:]+")).filter { it.isNotEmpty() }
             if (rmParts.isNotEmpty() && rmParts.all { p -> p.length >= 3 && p.all { it.isLetter() } }) {
                 val converted = rmParts.map { tryRomajiToKatakana(it) }
                 if (converted.all { it != null }) {
                     val joined = converted.joinToString("")
-                    if (joined.length >= 2) result.add(joined)
+                    if (joined.length >= 2) {
+                        result.add(joined)
+                        val longV = ROMAJI_EI_REGEX.replace(joined, "$1ー")
+                        if (longV != joined) result.add(longV)
+                    }
                 }
             }
 
-            // 2) Universal eSpeak-NG (en-gb) IPA -> Katakana (catches Muse, Grok, Docs, JAL, Keepa, Arc, NetworkPrint, etc.)
+            // 2) Universal eSpeak-NG (en-gb) IPA -> Katakana (digit-letter split + 2..6 vowel-ALL-CAPS lowercase)
             if (espeakReady) {
+                val digitSplit = DIGIT_LETTER_REGEX.replace(LETTER_DIGIT_REGEX.replace(src, "$1 $2"), "$1 $2")
                 val spaced = splitCamel(
-                    src.replace("&", " and ")
+                    digitSplit.replace("&", " and ")
                         .replace(":", "")
                         .replace("/", " "),
                 )
                 val toks = spaced.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
                 val normToks = toks.map { t ->
-                    if (t.length in 3..6 && t.all { it in 'A'..'Z' } && t.any { it in "AEIOU" }) {
+                    if (t.length in 2..6 && t.all { it in 'A'..'Z' } && t.any { it in "AEIOU" }) {
                         t.lowercase(Locale.ROOT)
                     } else {
                         t
@@ -339,5 +359,10 @@ class PhoneticKanaGenerator(context: Context) {
             }
             return out.toString().replace(Regex("ー{2,}"), "ー")
         }
+
+        private val MIXED_PREFIX_REGEX = Regex("^([A-Za-z]{1,3})([\\u3040-\\u30FF\\u4E00-\\u9FFF].*)$")
+        private val ROMAJI_EI_REGEX = Regex("([ケセテネヘメレゲゼデベペエ])イ")
+        private val DIGIT_LETTER_REGEX = Regex("([0-9])([A-Za-z])")
+        private val LETTER_DIGIT_REGEX = Regex("([A-Za-z])([0-9])")
     }
 }

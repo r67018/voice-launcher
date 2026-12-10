@@ -27,7 +27,25 @@ class AppMatcher(
     private val languageProfile: LanguageProfile,
 ) : Closeable {
     private val prefs = context.getSharedPreferences("voice_launcher_prefs", Context.MODE_PRIVATE)
+    private val usagePrefs = context.getSharedPreferences("voice_launcher_usage", Context.MODE_PRIVATE)
+    private val usageCounts = java.util.concurrent.ConcurrentHashMap<String, Int>().apply {
+        for ((k, v) in usagePrefs.all) {
+            if (v is Int && v > 0) put(k, v)
+        }
+    }
     private val phoneticMatcher = PhoneticMatcher(context, languageProfile)
+
+    fun recordLaunch(packageName: String) {
+        val next = (usageCounts[packageName] ?: 0) + 1
+        usageCounts[packageName] = next
+        usagePrefs.edit().putInt(packageName, next).apply()
+    }
+
+    /** Small bounded log-frequency prior (max +0.35 logp) to break close N-best ties without overriding clear acoustic winners. */
+    fun usageBonus(packageName: String): Float {
+        val count = usageCounts[packageName] ?: return 0f
+        return minOf(0.35f, (0.12 * kotlin.math.ln(1.0 + count)).toFloat())
+    }
 
     fun expandAppsForLanguage(apps: List<LaunchableApp>): List<LaunchableApp> {
         return languageProfile.expandApps(apps, phoneticMatcher)

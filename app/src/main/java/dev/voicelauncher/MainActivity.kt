@@ -739,21 +739,51 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun handleUtterance(result: SpeechResult) {
-        val spoken = result.text
         val durMs = if (result.speechDurMs > 0.0) result.speechDurMs else (result.samples?.size ?: 0) * 1000.0 / 16000.0
-        val (minUnits, maxUnits) = languageProfile.weightedCharLenRange(spoken)
-        val durPerMinUnit = if (durMs > 0.0) durMs / minUnits else 100.0
-        val durPerMaxUnit = if (durMs > 0.0) durMs / maxUnits else 100.0
-        val tooShort = durMs > 0.0 && durPerMinUnit < MIN_DUR_MS_PER_UNIT &&
-            !(result.avgLogProb >= -0.70f && durMs >= 200.0)
-        val tooLongGreyZone = durMs > 0.0 && result.avgLogProb < DUR_UPPER_GREY_ZONE_LOG_PROB && durPerMaxUnit > MAX_DUR_MS_PER_UNIT
-        val durGuardFailed = tooShort || tooLongGreyZone
-        val lowMarginGuard = result.avgLogProb < LOW_MARGIN_LOG_PROB && result.beamMargin < LOW_MARGIN_THRESHOLD
-        if (result.avgLogProb < MIN_TRIE_LOG_PROB || durGuardFailed || lowMarginGuard) {
-            if (durGuardFailed && result.avgLogProb >= MIN_TRIE_LOG_PROB) {
-                Log.d(TAG, "Dur/Len guard rejected '$spoken' (dur=${durMs.toInt()}ms, d/min=${"%.0f".format(durPerMinUnit)}, d/max=${"%.0f".format(durPerMaxUnit)}, logp=${"%.2f".format(result.avgLogProb)})")
-            } else if (lowMarginGuard && result.avgLogProb >= MIN_TRIE_LOG_PROB) {
-                Log.d(TAG, "Low-margin guard rejected '$spoken' (logp=${"%.2f".format(result.avgLogProb)}, mgn=${"%.2f".format(result.beamMargin)})")
+        fun checkDurGuard(txt: String, lp: Float): Pair<Boolean, String> {
+            val (minUnits, maxUnits) = languageProfile.weightedCharLenRange(txt)
+            val durPerMinUnit = if (durMs > 0.0) durMs / minUnits else 100.0
+            val durPerMaxUnit = if (durMs > 0.0) durMs / maxUnits else 100.0
+            val tooShort = durMs > 0.0 && durPerMinUnit < MIN_DUR_MS_PER_UNIT &&
+                !(lp >= -0.70f && durMs >= 200.0)
+            val tooLongGreyZone = durMs > 0.0 && lp < DUR_UPPER_GREY_ZONE_LOG_PROB && durPerMaxUnit > MAX_DUR_MS_PER_UNIT
+            return (tooShort || tooLongGreyZone) to "d/min=${"%.0f".format(durPerMinUnit)}, d/max=${"%.0f".format(durPerMaxUnit)}"
+        }
+
+        // N-Best duration + usage-frequency reranking (0ms extra inference cost)
+        var spoken = result.text
+        var effectiveLogProb = result.avgLogProb
+        if (result.nbest.size >= 2) {
+            val topLp = result.nbest[0].second
+            var bestText = spoken
+            var bestLp = effectiveLogProb
+            var bestScore = Float.NEGATIVE_INFINITY
+            for ((candText, candLp) in result.nbest) {
+                if (candLp < topLp - 0.55f) continue
+                val (candDurFail, _) = checkDurGuard(candText, candLp)
+                val candApp = appMatcher.match(candText, installedApps).app
+                val bonus = candApp?.let { appMatcher.usageBonus(it.packageName) } ?: 0f
+                val score = candLp + bonus + if (candDurFail) -1.5f else 0f
+                if (score > bestScore) {
+                    bestScore = score
+                    bestText = candText
+                    bestLp = candLp
+                }
+            }
+            if (bestText != spoken) {
+                Log.d(TAG, "N-Best reranked '$spoken' (${"%.2f".format(effectiveLogProb)}) -> '$bestText' (${"%.2f".format(bestLp)})")
+                spoken = bestText
+                effectiveLogProb = bestLp
+            }
+        }
+
+        val (durGuardFailed, durDbg) = checkDurGuard(spoken, effectiveLogProb)
+        val lowMarginGuard = effectiveLogProb < LOW_MARGIN_LOG_PROB && result.beamMargin < LOW_MARGIN_THRESHOLD
+        if (effectiveLogProb < MIN_TRIE_LOG_PROB || durGuardFailed || lowMarginGuard) {
+            if (durGuardFailed && effectiveLogProb >= MIN_TRIE_LOG_PROB) {
+                Log.d(TAG, "Dur/Len guard rejected '$spoken' (dur=${durMs.toInt()}ms, $durDbg, logp=${"%.2f".format(effectiveLogProb)})")
+            } else if (lowMarginGuard && effectiveLogProb >= MIN_TRIE_LOG_PROB) {
+                Log.d(TAG, "Low-margin guard rejected '$spoken' (logp=${"%.2f".format(effectiveLogProb)}, mgn=${"%.2f".format(result.beamMargin)})")
             }
             val pcm = result.samples
             if (pcm != null) {
@@ -873,7 +903,14 @@ class MainActivity : ComponentActivity() {
                             return
                         }
                     }
-                    val pickerCandidates = if (trieApp != null && !durGuardFailed && result.avgLogProb >= FUSION_MIN_LOG_PROB) {
+                    val nbestApps = result.nbest
+                        .filter { it.second >= FUSION_MIN_LOG_PROB }
+                        .mapNotNull { appMatcher.match(it.first, installedApps).app }
+                    val pickerCandidates = if (nbestApps.isNotEmpty() && !durGuardFailed) {
+                        (classified.candidates.take(MAX_PICKER_CANDIDATES - 1) + nbestApps + classified.candidates)
+                            .distinctBy { it.packageName }
+                            .take(MAX_PICKER_CANDIDATES)
+                    } else if (trieApp != null && !durGuardFailed && effectiveLogProb >= FUSION_MIN_LOG_PROB) {
                         (classified.candidates.take(MAX_PICKER_CANDIDATES - 1) + listOf(trieApp) + classified.candidates)
                             .distinctBy { it.packageName }
                             .take(MAX_PICKER_CANDIDATES)
@@ -1121,6 +1158,7 @@ class MainActivity : ComponentActivity() {
         val intent = packageManager.getLaunchIntentForPackage(packageName) ?: return
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         startActivity(intent)
+        appMatcher.recordLaunch(packageName)
     }
 
     private fun stopListening() {
