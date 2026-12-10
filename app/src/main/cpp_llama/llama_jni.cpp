@@ -13,6 +13,15 @@
 namespace {
 
 std::once_flag g_backend_once;
+std::atomic<bool> g_cancel_requested{false};
+
+bool load_progress_cb(float /* progress */, void * /* user_data */) {
+    return !g_cancel_requested.load(std::memory_order_relaxed);
+}
+
+bool decode_abort_cb(void * /* user_data */) {
+    return g_cancel_requested.load(std::memory_order_relaxed);
+}
 
 struct LlamaHandle {
     llama_model * model = nullptr;
@@ -26,6 +35,14 @@ struct LlamaHandle {
 
 extern "C" {
 
+JNIEXPORT void JNICALL
+Java_dev_voicelauncher_agent_LlamaEngine_nativeCancel(
+        JNIEnv * /* env */,
+        jclass /* clazz */) {
+    g_cancel_requested.store(true, std::memory_order_relaxed);
+    LOGI("Cancel requested (aborting active load/decode)");
+}
+
 JNIEXPORT jlong JNICALL
 Java_dev_voicelauncher_agent_LlamaEngine_nativeLoadModel(
         JNIEnv * env,
@@ -36,17 +53,20 @@ Java_dev_voicelauncher_agent_LlamaEngine_nativeLoadModel(
     std::call_once(g_backend_once, []() {
         llama_backend_init();
     });
+    g_cancel_requested.store(false, std::memory_order_relaxed);
 
     const char * path = env->GetStringUTFChars(modelPath, nullptr);
     if (!path) return 0;
 
     llama_model_params mparams = llama_model_default_params();
     mparams.n_gpu_layers = 0;
+    mparams.progress_callback = load_progress_cb;
+    mparams.progress_callback_user_data = nullptr;
 
     llama_model * model = llama_model_load_from_file(path, mparams);
     env->ReleaseStringUTFChars(modelPath, path);
     if (!model) {
-        LOGE("Failed to load GGUF model");
+        LOGE("Failed or cancelled loading GGUF model");
         return 0;
     }
 
@@ -55,6 +75,8 @@ Java_dev_voicelauncher_agent_LlamaEngine_nativeLoadModel(
     cparams.n_batch = 512;
     cparams.n_threads = nThreads > 0 ? nThreads : 4;
     cparams.n_threads_batch = cparams.n_threads;
+    cparams.abort_callback = decode_abort_cb;
+    cparams.abort_callback_data = nullptr;
 
     llama_context * ctx = llama_init_from_model(model, cparams);
     if (!ctx) {
@@ -131,10 +153,13 @@ Java_dev_voicelauncher_agent_LlamaEngine_nativeComplete(
 
     // Prefill in chunks of n_batch.
     for (int32_t off = 0; off < n_tokens; off += h->n_batch) {
+        if (g_cancel_requested.load(std::memory_order_relaxed)) {
+            return env->NewStringUTF("");
+        }
         int32_t chunk = std::min(h->n_batch, n_tokens - off);
         llama_batch batch = llama_batch_get_one(tokens.data() + off, chunk);
         if (llama_decode(h->ctx, batch) != 0) {
-            LOGE("llama_decode failed during prefill at offset %d", off);
+            LOGE("llama_decode failed or aborted during prefill at offset %d", off);
             return env->NewStringUTF("");
         }
     }
@@ -157,6 +182,9 @@ Java_dev_voicelauncher_agent_LlamaEngine_nativeComplete(
     char piece[256];
 
     for (int32_t step = 0; step < limit; ++step) {
+        if (g_cancel_requested.load(std::memory_order_relaxed)) {
+            break;
+        }
         llama_token tok = llama_sampler_sample(smpl, h->ctx, -1);
         if (llama_vocab_is_eog(h->vocab, tok)) {
             break;

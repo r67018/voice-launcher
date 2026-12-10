@@ -100,6 +100,7 @@ class ScreenAgentController(
         val engine = try {
             LlamaEngine(modelFile)
         } catch (t: Throwable) {
+            if (!isActive) throw CancellationException()
             logLine("Load failed: ${t.message}")
             return@withContext AgentResult(false, "モデル読込失敗: ${t.message}", 0)
         }
@@ -117,6 +118,7 @@ class ScreenAgentController(
                 onStatus("考えています ($step/$MAX_STEPS)…")
                 val prompt = buildPrompt(modelFile.name, goal, snap, history.takeLast(5))
                 val raw = engine.complete(prompt, grammar = ACTION_GRAMMAR, maxTokens = 96).trim()
+                if (!isActive) throw CancellationException()
                 logLine("step=$step app=${snap.packageName} raw=$raw")
 
                 val json = runCatching { JSONObject(raw) }.getOrNull()

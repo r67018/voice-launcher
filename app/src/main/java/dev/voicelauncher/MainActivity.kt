@@ -1570,6 +1570,8 @@ class MainActivity : ComponentActivity() {
         agentJob = agentScope.launch {
             val a11y = ScreenAgentAccessibilityService.instance
             a11y?.showAgentOverlay("$modelLabel · 準備中…") {
+                a11y.hideAgentOverlay()
+                dev.voicelauncher.agent.LlamaEngine.cancelActive()
                 agentJob?.cancel()
             }
             try {

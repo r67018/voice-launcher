@@ -53,6 +53,13 @@ class LlamaEngine(
             System.loadLibrary("llama_jni")
         }
 
+        fun cancelActive() {
+            nativeCancel()
+        }
+
+        @JvmStatic
+        private external fun nativeCancel()
+
         private fun detectThreads(): Int {
             val cores = Runtime.getRuntime().availableProcessors()
             return cores.coerceIn(4, 6)
