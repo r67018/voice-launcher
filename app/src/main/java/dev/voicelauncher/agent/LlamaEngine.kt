@@ -30,6 +30,7 @@ class LlamaEngine(
         rawFormattedPrompt: String,
         grammar: String?,
         maxTokens: Int,
+        imageBytes: ByteArray?,
     ): String = complete(rawFormattedPrompt, grammar, maxTokens)
 
     fun complete(prompt: String, grammar: String? = null, maxTokens: Int = 96): String {

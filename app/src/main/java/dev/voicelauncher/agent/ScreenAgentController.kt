@@ -215,7 +215,13 @@ class ScreenAgentController(
                 prevScreenSig = screenSig
 
                 onStatus("考えています ($step/$MAX_STEPS)…")
-                val userBody = buildUserBody(goal, snap, history.takeLast(5))
+                val onHomeLauncher = snap.packageName == context.packageName
+                val screenshotBytes = if (engine.supportsVision && !onHomeLauncher) {
+                    service.captureAnnotatedScreenshot(snap.elements, maxHeight = 512)
+                } else {
+                    null
+                }
+                val userBody = buildUserBody(goal, snap, history.takeLast(5), hasScreenshot = screenshotBytes != null)
                 val prompt = formatChatPrompt(modelFile.name, userBody)
                 val raw = engine.complete(
                     systemPrompt = SYSTEM_PROMPT,
@@ -223,6 +229,7 @@ class ScreenAgentController(
                     rawFormattedPrompt = prompt,
                     grammar = ACTION_GRAMMAR,
                     maxTokens = 160,
+                    imageBytes = screenshotBytes,
                 ).trim()
                 if (!isActive) throw CancellationException()
                 val elSummary = snap.elements.take(18).joinToString(", ") { "${it.id}:${it.role}:${it.label.take(16)}" }
@@ -562,6 +569,7 @@ class ScreenAgentController(
         goal: String,
         snap: ScreenSnapshot,
         recentHistory: List<String>,
+        hasScreenshot: Boolean = false,
     ): String {
         val histText = if (recentHistory.isEmpty()) "(none)" else recentHistory.joinToString("\n")
         val onHomeLauncher = snap.packageName == context.packageName
@@ -587,6 +595,9 @@ class ScreenAgentController(
         return buildString {
             append("Goal: ").append(goal).append("\n")
             append("Recent actions:\n").append(histText).append("\n")
+            if (hasScreenshot) {
+                append("Image: current screen with numbered boxes matching the IDs below (cyan=edit, red=btn, yellow=item).\n")
+            }
             append("Current screen:\n").append(screenSection)
             append("Output one JSON action.")
         }

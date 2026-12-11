@@ -2,16 +2,22 @@ package dev.voicelauncher.agent
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.Display
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
@@ -20,6 +26,7 @@ import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.LinearLayout
 import android.widget.TextView
+import java.io.ByteArrayOutputStream
 
 data class ScreenElement(
     val id: Int,
@@ -417,6 +424,136 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
             elements = elements,
             pageTexts = pageTexts,
         )
+    }
+
+    /**
+     * Captures a downscaled RGB screenshot (API 30+) and draws Set-of-Mark numbered bounding boxes
+     * matching [elements] IDs so multimodal VLMs see both visual layout/icons and exact element IDs.
+     */
+    fun captureAnnotatedScreenshot(
+        elements: List<ScreenElement>,
+        maxHeight: Int = 512,
+    ): ByteArray? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        val t0 = System.currentTimeMillis()
+        val ov = overlayView
+        var hidOverlay = false
+        if (ov != null) {
+            val hideLatch = java.util.concurrent.CountDownLatch(1)
+            mainHandler.post {
+                ov.visibility = View.INVISIBLE
+                hideLatch.countDown()
+            }
+            hideLatch.await(100, java.util.concurrent.TimeUnit.MILLISECONDS)
+            hidOverlay = true
+        }
+
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var resultBytes: ByteArray? = null
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        if (hidOverlay && ov != null && overlayView === ov) {
+                            ov.visibility = View.VISIBLE
+                        }
+                        val hb = screenshot.hardwareBuffer
+                        try {
+                            val hwBmp = Bitmap.wrapHardwareBuffer(hb, screenshot.colorSpace)
+                            if (hwBmp != null) {
+                                val srcW = hwBmp.width
+                                val srcH = hwBmp.height
+                                val scale = (maxHeight.toFloat() / srcH.coerceAtLeast(1)).coerceAtMost(1f)
+                                val dstW = (srcW * scale).toInt().coerceAtLeast(1)
+                                val dstH = (srcH * scale).toInt().coerceAtLeast(1)
+                                val soft = hwBmp.copy(Bitmap.Config.ARGB_8888, false)
+                                hwBmp.recycle()
+                                if (soft != null) {
+                                    val scaled = Bitmap.createScaledBitmap(soft, dstW, dstH, true)
+                                    if (scaled !== soft) soft.recycle()
+                                    val annotated = scaled.copy(Bitmap.Config.ARGB_8888, true)
+                                    scaled.recycle()
+                                    drawSetOfMarks(annotated, elements, scale)
+                                    val baos = ByteArrayOutputStream()
+                                    annotated.compress(Bitmap.CompressFormat.PNG, 90, baos)
+                                    annotated.recycle()
+                                    resultBytes = baos.toByteArray()
+                                    Log.i(TAG, "Screenshot ${dstW}x${dstH} (${resultBytes!!.size / 1024}KB) in ${System.currentTimeMillis() - t0}ms")
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            Log.w(TAG, "Screenshot processing failed: ${t.message}")
+                        } finally {
+                            runCatching { hb.close() }
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        if (hidOverlay && ov != null && overlayView === ov) {
+                            ov.visibility = View.VISIBLE
+                        }
+                        Log.w(TAG, "takeScreenshot failed: errorCode=$errorCode")
+                        latch.countDown()
+                    }
+                },
+            )
+            latch.await(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (t: Throwable) {
+            Log.w(TAG, "takeScreenshot exception: ${t.message}")
+            if (hidOverlay && ov != null) {
+                mainHandler.post { if (overlayView === ov) ov.visibility = View.VISIBLE }
+            }
+        }
+        return resultBytes
+    }
+
+    private fun drawSetOfMarks(bitmap: Bitmap, elements: List<ScreenElement>, scale: Float) {
+        val canvas = Canvas(bitmap)
+        val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 1.6f
+        }
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+            color = Color.argb(215, 16, 18, 24)
+        }
+        val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val maxW = bitmap.width.toFloat()
+        val maxH = bitmap.height.toFloat()
+        val rect = RectF()
+        val badge = RectF()
+
+        for (el in elements) {
+            val l = (el.bounds.left * scale).coerceIn(0f, maxW - 1f)
+            val t = (el.bounds.top * scale).coerceIn(0f, maxH - 1f)
+            val r = (el.bounds.right * scale).coerceIn(l + 1f, maxW)
+            val b = (el.bounds.bottom * scale).coerceIn(t + 1f, maxH)
+            boxPaint.color = when {
+                el.editable -> Color.rgb(0, 229, 255)
+                el.role == "btn" || el.checkable -> Color.rgb(255, 82, 82)
+                else -> Color.rgb(255, 215, 64)
+            }
+            rect.set(l, t, r, b)
+            canvas.drawRect(rect, boxPaint)
+
+            val label = el.id.toString()
+            val tw = textPaint.measureText(label)
+            val padX = 3f
+            val badgeW = tw + padX * 2f
+            val badgeH = 14f
+            val bx = l.coerceIn(0f, (maxW - badgeW).coerceAtLeast(0f))
+            val by = t.coerceIn(0f, (maxH - badgeH).coerceAtLeast(0f))
+            badge.set(bx, by, bx + badgeW, by + badgeH)
+            canvas.drawRoundRect(badge, 3f, 3f, bgPaint)
+            canvas.drawText(label, bx + padX, by + badgeH - 3f, textPaint)
+        }
     }
 
     fun tapElement(el: ScreenElement): Boolean {
