@@ -625,12 +625,12 @@ Actions:
 {"act":"open_settings","target":"developer"|"wifi"|"bluetooth"|"display"|"sound"|"battery"|"apps"|"accessibility"|"main"}
 {"act":"open_app","text":"<app>"} | {"act":"tap","id":<id>} | {"act":"type","id":<id>,"text":"<text>"} | {"act":"scroll","dir":"down"|"up"} | {"act":"back"} | {"act":"done","reason":"<ja>"} | {"act":"stop","reason":"<ja>"}
 Rules:
-1. Open apps with open_app using an exact installed app name (never tap/scroll home launcher or invent app names). Use open_settings for Android settings.
+1. Open apps with open_app using an exact installed app name matching the goal's intent (e.g. a music app to play a song, a chat app to message, a browser to search; never tap/scroll home launcher or invent app names). Use open_settings for Android settings.
 2. In chat/messaging apps, BEFORE typing, check if the chat header or input placeholder matches the target person/bot in Goal; if it is a DIFFERENT person/bot, tap Back first to switch chats.
 3. If target item/song is not visible and Search/検索 is shown, tap Search first instead of scrolling.
 4. Use type ONLY on role=edit. Once text is in edit, tap Send/送信/Search instead of typing again.
 5. Only use IDs in Current screen. On [NO SCREEN CHANGE] or wrong screen, use back or another element.
-6. Return done immediately once goal is achieved (e.g., app already opened for a launch-only goal, or message already sent; never tap chat bubbles). Think in at most 1 short sentence (under 15 words), then output ONLY raw JSON."""
+6. Return done immediately once goal is achieved (e.g., app already opened for a launch-only goal, or message already sent; never tap chat bubbles). Output ONLY raw JSON."""
 
         // GBNF grammar guaranteeing strict single-object JSON action output.
         private const val ACTION_GRAMMAR = """
