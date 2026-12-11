@@ -228,10 +228,21 @@ class ScreenAgentController(
                 val elSummary = snap.elements.take(18).joinToString(", ") { "${it.id}:${it.role}:${it.label.take(16)}" }
                 logLine("step=$step app=${snap.packageName} raw=$raw els=[$elSummary]")
 
-                val json = extractJsonObject(raw)
-                if (json == null) {
+                val rawJson = extractJsonObject(raw)
+                if (rawJson == null) {
                     history.add("step$step: invalid_json (output ONLY one raw JSON object)")
                     continue
+                }
+                // Gracefully unwrap nested {"act":{"type":{"id":...}}} if a small model nests the action object.
+                val json = run {
+                    val actObj = rawJson.optJSONObject("act")
+                    val nestedKey = actObj?.keys()?.let { if (it.hasNext()) it.next() else null }
+                    val nestedBody = if (nestedKey != null) actObj.optJSONObject(nestedKey) else null
+                    if (nestedKey != null && nestedBody != null) {
+                        JSONObject(nestedBody.toString()).apply { put("act", nestedKey) }
+                    } else {
+                        rawJson
+                    }
                 }
 
                 val act = json.optString("act")

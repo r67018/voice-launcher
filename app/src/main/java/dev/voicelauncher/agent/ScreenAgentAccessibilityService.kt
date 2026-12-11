@@ -17,6 +17,7 @@ import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.LinearLayout
 import android.widget.TextView
 
@@ -452,7 +453,7 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
         // query listener or IME until actually tapped and focused first.
         if (target == null || !target.isFocused) {
             dispatchTap(el.bounds.exactCenterX(), el.bounds.exactCenterY())
-            runCatching { Thread.sleep(400) }
+            runCatching { Thread.sleep(500) }
             val freshRoot = rootInActiveWindow ?: return false
             target = findFocusedOrFirstEditable(freshRoot)
                 ?: findEditableNodeAtBounds(freshRoot, el.bounds)
@@ -464,15 +465,82 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
                 putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
             if (target.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                runCatching { Thread.sleep(220) }
-                // Submit search / confirm input via IME Enter action (API 30+)
+                runCatching { Thread.sleep(260) }
+                // Submit search / confirm input via IME Enter action (API 30+) on the fresh focused node
+                val freshTarget = rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    ?: target.also { runCatching { it.refresh() } }
+                var imeEnterOk = false
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    target.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    imeEnterOk = freshTarget.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                }
+                val lowHint = (el.label + " " + (freshTarget.hintText ?: "") + " " + (freshTarget.contentDescription ?: ""))
+                    .lowercase(java.util.Locale.ROOT)
+                val looksLikeSearch = lowHint.contains("search") ||
+                    lowHint.contains("検索") ||
+                    lowHint.contains("探す") ||
+                    lowHint.contains("url") ||
+                    lowHint.contains("address") ||
+                    lowHint.contains("artists") ||
+                    lowHint.contains("songs")
+                runCatching { Thread.sleep(300) }
+                val imeStillOpen = windows.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                if ((!imeEnterOk || imeStillOpen) && looksLikeSearch) {
+                    val tappedIme = submitViaImeWindow(allowCornerFallback = true)
+                    Log.i(TAG, "typeIntoElement: imeEnter=$imeEnterOk imeStillOpen=$imeStillOpen tappedIme=$tappedIme")
+                } else {
+                    Log.i(TAG, "typeIntoElement: imeEnter=$imeEnterOk imeStillOpen=$imeStillOpen search=$looksLikeSearch")
                 }
                 return true
             }
         }
         return false
+    }
+
+    private fun submitViaImeWindow(allowCornerFallback: Boolean): Boolean {
+        val imeWin = windows.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+            ?: return false
+        val imeRoot = imeWin.root
+        if (imeRoot != null) {
+            val actionKey = findImeSubmitKey(imeRoot)
+            if (actionKey != null) {
+                if (actionKey.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+                val r = Rect()
+                actionKey.getBoundsInScreen(r)
+                if (r.width() > 0 && r.height() > 0) {
+                    return dispatchTap(r.exactCenterX(), r.exactCenterY())
+                }
+            }
+        }
+        if (allowCornerFallback) {
+            val r = Rect()
+            imeWin.getBoundsInScreen(r)
+            if (r.width() > 0 && r.height() > 0) {
+                // Standard bottom-right IME action key (Search / Go / Done) on Android keyboards
+                val x = r.right - r.width() * 0.085f
+                val y = r.bottom - r.height() * 0.135f
+                return dispatchTap(x, y)
+            }
+        }
+        return false
+    }
+
+    private fun findImeSubmitKey(node: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+        if (!node.isVisibleToUser) return null
+        val label = ((node.contentDescription?.toString() ?: "") + " " + (node.text?.toString() ?: ""))
+            .lowercase(java.util.Locale.ROOT)
+            .trim()
+        if (label.isNotEmpty() && !label.contains("newline") && !label.contains("改行") && !label.contains("voice") && !label.contains("音声")) {
+            val isSubmit = label == "search" || label == "go" || label == "enter" || label == "done" ||
+                label == "検索" || label == "移動" || label == "実行" || label == "確定" ||
+                label.contains("search") || label.contains("検索")
+            if (isSubmit && node.isClickable) return node
+        }
+        for (i in 0 until node.childCount) {
+            val c = node.getChild(i) ?: continue
+            val found = findImeSubmitKey(c)
+            if (found != null) return found
+        }
+        return null
     }
 
     fun scrollScreen(down: Boolean): Boolean {
