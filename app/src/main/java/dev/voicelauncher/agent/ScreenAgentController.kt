@@ -275,7 +275,12 @@ class ScreenAgentController(
                         delay(900)
                     }
                     "open_app" -> {
-                        val name = json.optString("text", "")
+                        val name = json.optString("text", "").ifBlank { json.optString("target", "") }
+                        val resolved = resolveAppFromPhrase(name, isExplicitAppName = true)
+                        if (resolved != null && resolved.packageName == snap.packageName) {
+                            history.add("open_app($name) -> ALREADY OPEN (you are already in '${resolved.label}'; tap/type/scroll inside this screen instead!)")
+                            continue
+                        }
                         onStatus("$name を起動中…")
                         val launched = openAppByName(name)
                         if (launched != null) {
@@ -673,7 +678,7 @@ Rules:
 1. On home_launcher, use open_app with an EXACT installed app name matching the goal's intent (e.g. play/stream a song or music -> a music/media app; send a message -> a chat app; web lookup -> a browser; never invent app names or tap/scroll home launcher). Use open_settings for Android settings.
 2. In chat/messaging apps, BEFORE typing, check if the chat header or input placeholder matches the target person/bot in Goal; if it is a DIFFERENT person/bot, tap Back first to switch chats.
 3. To find a specific item/song/person not visible on screen: do NOT tap a generic Play/Pause button; if a role=edit search bar is visible, use type on that edit ID with the core search keyword instead of scrolling; otherwise if a Search/検索 button or tab is visible, tap it first.
-4. Use type ONLY on role=edit. Once search results appear or text is in edit, tap the matching result or Send/送信 button instead of typing again.
+4. Use type ONLY on role=edit. Once search results appear, tap the matching result item/title itself (NEVER tap a generic bottom mini-player Play/Pause button) or tap Send/送信 in chat instead of typing again.
 5. Only use IDs in Current screen. On [NO SCREEN CHANGE] or wrong screen, use back or another element.
 6. Return done immediately once goal is achieved (e.g. app opened for launch-only goal, song started playing, or message sent). Output ONLY raw JSON."""
 
