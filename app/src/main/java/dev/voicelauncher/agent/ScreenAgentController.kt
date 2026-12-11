@@ -186,6 +186,9 @@ class ScreenAgentController(
         }
 
         var prevScreenSig: String? = null
+        var lastTapKey: String? = null
+        var repeatTapCount = 0
+        logLine("engine_ready vision=${engine.supportsVision}")
         try {
             for (step in 1..MAX_STEPS) {
                 if (!isActive) throw CancellationException()
@@ -233,7 +236,7 @@ class ScreenAgentController(
                 ).trim()
                 if (!isActive) throw CancellationException()
                 val elSummary = snap.elements.take(18).joinToString(", ") { "${it.id}:${it.role}:${it.label.take(16)}" }
-                logLine("step=$step app=${snap.packageName} raw=$raw els=[$elSummary]")
+                logLine("step=$step app=${snap.packageName} img=${screenshotBytes != null} raw=$raw els=[$elSummary]")
 
                 val rawJson = extractJsonObject(raw)
                 if (rawJson == null) {
@@ -300,15 +303,28 @@ class ScreenAgentController(
                                 step,
                             )
                         }
+                        val tapKey = "${snap.packageName}:$id"
+                        if (tapKey == lastTapKey) {
+                            repeatTapCount++
+                        } else {
+                            lastTapKey = tapKey
+                            repeatTapCount = 1
+                        }
+                        if (repeatTapCount >= 3) {
+                            history.add("tap($id '${el.label.take(24)}') -> BLOCKED_LOOP (you already tapped ID $id repeatedly; pick a DIFFERENT element like Search or back!)")
+                            continue
+                        }
                         onStatus("タップ: ${el.label.take(18)}")
                         val ok = service.tapElement(el)
                         val lowLabel = el.label.lowercase(Locale.ROOT)
                         val looksLikeSend = lowLabel.contains("send") || lowLabel.contains("送信")
                         val hadRecentType = history.lastOrNull()?.startsWith("type(") == true
-                        val note = if (ok && looksLikeSend && hadRecentType) {
-                            " [MESSAGE SENT - return done now if goal was sending/asking a message!]"
-                        } else {
-                            ""
+                        val note = when {
+                            ok && looksLikeSend && hadRecentType ->
+                                " [MESSAGE SENT - return done now if goal was sending/asking a message!]"
+                            repeatTapCount == 2 ->
+                                " [WARNING: tapped ID $id twice in a row - do NOT tap ID $id again; use Search or another element]"
+                            else -> ""
                         }
                         history.add("tap($id '${el.label.take(24)}') -> $ok$note")
                         delay(750)
@@ -656,7 +672,7 @@ Actions:
 Rules:
 1. On home_launcher, use open_app with an EXACT installed app name matching the goal's intent (e.g. play/stream a song or music -> a music/media app; send a message -> a chat app; web lookup -> a browser; never invent app names or tap/scroll home launcher). Use open_settings for Android settings.
 2. In chat/messaging apps, BEFORE typing, check if the chat header or input placeholder matches the target person/bot in Goal; if it is a DIFFERENT person/bot, tap Back first to switch chats.
-3. To find an item/song not visible on screen: if a role=edit search bar is visible, use type on that edit ID with the core search keyword instead of scrolling; otherwise if a Search/検索 button or tab is visible, tap it first.
+3. To find a specific item/song/person not visible on screen: do NOT tap a generic Play/Pause button; if a role=edit search bar is visible, use type on that edit ID with the core search keyword instead of scrolling; otherwise if a Search/検索 button or tab is visible, tap it first.
 4. Use type ONLY on role=edit. Once search results appear or text is in edit, tap the matching result or Send/送信 button instead of typing again.
 5. Only use IDs in Current screen. On [NO SCREEN CHANGE] or wrong screen, use back or another element.
 6. Return done immediately once goal is achieved (e.g. app opened for launch-only goal, song started playing, or message sent). Output ONLY raw JSON."""
