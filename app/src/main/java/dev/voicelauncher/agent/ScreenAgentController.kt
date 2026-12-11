@@ -222,7 +222,7 @@ class ScreenAgentController(
                     userPrompt = userBody,
                     rawFormattedPrompt = prompt,
                     grammar = ACTION_GRAMMAR,
-                    maxTokens = 96,
+                    maxTokens = 160,
                 ).trim()
                 if (!isActive) throw CancellationException()
                 val elSummary = snap.elements.take(18).joinToString(", ") { "${it.id}:${it.role}:${it.label.take(16)}" }
@@ -620,30 +620,31 @@ class ScreenAgentController(
             "purchase", "checkout", "pay now", "place order", "uninstall", "factory reset", "erase all",
         )
 
-        private const val SYSTEM_PROMPT = """Android UI agent. Output ONE JSON action for Goal.
+        private const val SYSTEM_PROMPT = """Android UI agent. Output ONE JSON object with a brief "why" (<=12 words) FIRST, then "act".
 Actions:
-{"act":"open_settings","target":"developer"|"wifi"|"bluetooth"|"display"|"sound"|"battery"|"apps"|"accessibility"|"main"}
-{"act":"open_app","text":"<app>"} | {"act":"tap","id":<id>} | {"act":"type","id":<id>,"text":"<text>"} | {"act":"scroll","dir":"down"|"up"} | {"act":"back"} | {"act":"done","reason":"<ja>"} | {"act":"stop","reason":"<ja>"}
+{"why":"<brief>","act":"open_settings","target":"developer"|"wifi"|"bluetooth"|"display"|"sound"|"battery"|"apps"|"accessibility"|"main"}
+{"why":"<brief>","act":"open_app","text":"<app>"} | {"why":"<brief>","act":"tap","id":<id>} | {"why":"<brief>","act":"type","id":<id>,"text":"<text>"} | {"why":"<brief>","act":"scroll","dir":"down"|"up"} | {"why":"<brief>","act":"back"} | {"why":"<brief>","act":"done","reason":"<ja>"} | {"why":"<brief>","act":"stop","reason":"<ja>"}
 Rules:
-1. Open apps with open_app using an exact installed app name matching the goal's intent (e.g. a music app to play a song, a chat app to message, a browser to search; never tap/scroll home launcher or invent app names). Use open_settings for Android settings.
+1. On home_launcher, use open_app with an EXACT installed app name matching the goal's intent (e.g. play/stream a song or music -> a music/media app; send a message -> a chat app; web lookup -> a browser; never invent app names or tap/scroll home launcher). Use open_settings for Android settings.
 2. In chat/messaging apps, BEFORE typing, check if the chat header or input placeholder matches the target person/bot in Goal; if it is a DIFFERENT person/bot, tap Back first to switch chats.
-3. If target item/song is not visible and Search/検索 is shown, tap Search first instead of scrolling.
-4. Use type ONLY on role=edit. Once text is in edit, tap Send/送信/Search instead of typing again.
+3. To find an item/song not visible on screen: if a role=edit search bar is visible, use type on that edit ID with the core search keyword instead of scrolling; otherwise if a Search/検索 button or tab is visible, tap it first.
+4. Use type ONLY on role=edit. Once search results appear or text is in edit, tap the matching result or Send/送信 button instead of typing again.
 5. Only use IDs in Current screen. On [NO SCREEN CHANGE] or wrong screen, use back or another element.
-6. Return done immediately once goal is achieved (e.g., app already opened for a launch-only goal, or message already sent; never tap chat bubbles). Output ONLY raw JSON."""
+6. Return done immediately once goal is achieved (e.g. app opened for launch-only goal, song started playing, or message sent). Output ONLY raw JSON."""
 
-        // GBNF grammar guaranteeing strict single-object JSON action output.
+        // GBNF grammar guaranteeing strict single-object JSON action output with brief reasoning first.
         private const val ACTION_GRAMMAR = """
-root   ::= open-settings | open-app | tap | type-act | scroll | back | done | stop
-open-settings ::= "{\"act\":\"open_settings\",\"target\":\"" target "\"}"
+root   ::= "{\"why\":" string "," act-body "}"
+act-body ::= open-settings | open-app | tap | type-act | scroll | back | done | stop
+open-settings ::= "\"act\":\"open_settings\",\"target\":\"" target "\""
 target ::= "developer" | "wifi" | "bluetooth" | "display" | "sound" | "battery" | "apps" | "accessibility" | "main"
-open-app ::= "{\"act\":\"open_app\",\"text\":" string "}"
-tap    ::= "{\"act\":\"tap\",\"id\":" int "}"
-type-act ::= "{\"act\":\"type\",\"id\":" int ",\"text\":" string "}"
-scroll ::= "{\"act\":\"scroll\",\"dir\":\"" ("down" | "up") "\"}"
-back   ::= "{\"act\":\"back\"}"
-done   ::= "{\"act\":\"done\",\"reason\":" string "}"
-stop   ::= "{\"act\":\"stop\",\"reason\":" string "}"
+open-app ::= "\"act\":\"open_app\",\"text\":" string
+tap    ::= "\"act\":\"tap\",\"id\":" int
+type-act ::= "\"act\":\"type\",\"id\":" int ",\"text\":" string
+scroll ::= "\"act\":\"scroll\",\"dir\":\"" ("down" | "up") "\""
+back   ::= "\"act\":\"back\""
+done   ::= "\"act\":\"done\",\"reason\":" string
+stop   ::= "\"act\":\"stop\",\"reason\":" string
 int    ::= [1-9] [0-9]?
 string ::= "\"" ([^"\\] | "\\" ["\\/bfnrt])* "\""
 """
