@@ -448,12 +448,17 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
     fun typeIntoElement(el: ScreenElement, text: String): Boolean {
         val root = rootInActiveWindow ?: return false
         var target = findEditableNodeAtBounds(root, el.bounds)
+        val exactClickable = findClickableNodeAtBounds(root, el.bounds)
+        val isProxyTrigger = exactClickable != null && !isEditable(exactClickable)
 
-        // Many apps (e.g. SearchView / AutoCompleteTextView overlays) do not activate their
-        // query listener or IME until actually tapped and focused first.
-        if (target == null || !target.isFocused) {
-            dispatchTap(el.bounds.exactCenterX(), el.bounds.exactCenterY())
-            runCatching { Thread.sleep(500) }
+        // Many apps (e.g. SearchView / collapsed search bars with a dummyView trigger) do not open
+        // their active search screen / IME until the clickable trigger is actually clicked first.
+        if (target == null || !target.isFocused || isProxyTrigger) {
+            val clicked = exactClickable?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+            if (!clicked) {
+                dispatchTap(el.bounds.exactCenterX(), el.bounds.exactCenterY())
+            }
+            runCatching { Thread.sleep(550) }
             val freshRoot = rootInActiveWindow ?: return false
             target = findFocusedOrFirstEditable(freshRoot)
                 ?: findEditableNodeAtBounds(freshRoot, el.bounds)
@@ -563,11 +568,35 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
     fun goHome(): Boolean = performGlobalAction(GLOBAL_ACTION_HOME)
 
     private fun dispatchTap(x: Float, y: Float): Boolean {
+        val ov = overlayView
+        var hidOverlay = false
+        if (ov != null) {
+            val loc = IntArray(2)
+            ov.getLocationOnScreen(loc)
+            val pad = 16
+            if (x >= loc[0] - pad && x <= loc[0] + ov.width + pad &&
+                y >= loc[1] - pad && y <= loc[1] + ov.height + pad
+            ) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                mainHandler.post {
+                    ov.visibility = View.GONE
+                    latch.countDown()
+                }
+                latch.await(150, java.util.concurrent.TimeUnit.MILLISECONDS)
+                hidOverlay = true
+            }
+        }
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
             .addStroke(GestureDescription.StrokeDescription(path, 0, 60))
             .build()
-        return dispatchGesture(gesture, null, null)
+        val ok = dispatchGesture(gesture, null, null)
+        if (hidOverlay && ov != null) {
+            mainHandler.postDelayed({
+                if (overlayView === ov) ov.visibility = View.VISIBLE
+            }, 140)
+        }
+        return ok
     }
 
     private fun isEditable(node: AccessibilityNodeInfo): Boolean {
