@@ -378,12 +378,15 @@ class ScreenAgentAccessibilityService : AccessibilityService() {
         // Non-clickable texts (priority == 2) are placed in pageTexts WITHOUT numeric IDs so
         // small LLMs never mistakenly tap or type into static page titles like "Search".
         val selected = mutableListOf<RawElement>()
-        val seenBtnLabels = HashSet<String>()
+        val seenLabels = HashSet<String>()
         val p0 = raw.filter { r ->
             if (r.priority != 0) return@filter false
-            if (r.role == "btn") seenBtnLabels.add(r.label) else true
+            if (r.editable) true else seenLabels.add("${r.role}:${r.label}")
         }
-        val p1 = raw.filter { it.priority == 1 }
+        val p1 = raw.filter { r ->
+            if (r.priority != 1) return@filter false
+            if (r.editable) true else seenLabels.add("${r.role}:${r.label}")
+        }
         val pageTexts = raw.filter { it.priority == 2 }
             .map { it.label }
             .distinct()

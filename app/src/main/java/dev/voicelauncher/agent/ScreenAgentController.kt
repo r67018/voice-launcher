@@ -284,7 +284,15 @@ class ScreenAgentController(
                         }
                         onStatus("タップ: ${el.label.take(18)}")
                         val ok = service.tapElement(el)
-                        history.add("tap($id '${el.label.take(24)}') -> $ok")
+                        val lowLabel = el.label.lowercase(Locale.ROOT)
+                        val looksLikeSend = lowLabel.contains("send") || lowLabel.contains("送信")
+                        val hadRecentType = history.lastOrNull()?.startsWith("type(") == true
+                        val note = if (ok && looksLikeSend && hadRecentType) {
+                            " [MESSAGE SENT - return done now if goal was sending/asking a message!]"
+                        } else {
+                            ""
+                        }
+                        history.add("tap($id '${el.label.take(24)}') -> $ok$note")
                         delay(750)
                     }
                     "type" -> {
@@ -415,19 +423,25 @@ class ScreenAgentController(
 
         // 4. Universal eSpeak IPA + ICU phonetic fallback (same engine as 1-tap voice launch)
         val directFallback = appMatcher.classifyFallback(phrase, apps, limit = 4)
-        directFallback.autoLaunchApp?.let { return it }
+        if (isExplicitAppName || chunks.size <= 1) {
+            directFallback.autoLaunchApp?.let { return it }
+        }
         if (isExplicitAppName && directFallback.candidates.isNotEmpty() && directFallback.topScore >= 0.72 && directFallback.margin >= 0.05) {
             return directFallback.candidates.first()
         }
 
         // 5. Phonetic fallback on individual chunks of a longer sentence (e.g. "アップルミュージックで...")
+        // For free-form goal sentences (!isExplicitAppName), require very high confidence so song titles
+        // or topics (e.g. "コネクト") never false-launch unrelated apps (e.g. "Nocsta").
         var bestChunkApp: LaunchableApp? = null
         var bestChunkScore = 0.0
         for (chunk in chunks) {
             val fc = appMatcher.classifyFallback(chunk, apps, limit = 2)
-            fc.autoLaunchApp?.let { return it }
-            val threshold = if (isExplicitAppName) 0.74 else 0.78
-            val minMargin = if (isExplicitAppName) 0.05 else 0.06
+            if (isExplicitAppName) {
+                fc.autoLaunchApp?.let { return it }
+            }
+            val threshold = if (isExplicitAppName) 0.74 else 0.85
+            val minMargin = if (isExplicitAppName) 0.05 else 0.08
             if (fc.candidates.isNotEmpty() && fc.topScore >= threshold && fc.margin >= minMargin && fc.topScore > bestChunkScore) {
                 bestChunkScore = fc.topScore
                 bestChunkApp = fc.candidates.first()
@@ -612,11 +626,11 @@ Actions:
 {"act":"open_app","text":"<app>"} | {"act":"tap","id":<id>} | {"act":"type","id":<id>,"text":"<text>"} | {"act":"scroll","dir":"down"|"up"} | {"act":"back"} | {"act":"done","reason":"<ja>"} | {"act":"stop","reason":"<ja>"}
 Rules:
 1. Open apps with open_app using an exact installed app name (never tap/scroll home launcher or invent app names). Use open_settings for Android settings.
-2. In chat apps, verify header/placeholder matches target person/bot; if wrong chat, tap Back first.
+2. In chat/messaging apps, BEFORE typing, check if the chat header or input placeholder matches the target person/bot in Goal; if it is a DIFFERENT person/bot, tap Back first to switch chats.
 3. If target item/song is not visible and Search/検索 is shown, tap Search first instead of scrolling.
 4. Use type ONLY on role=edit. Once text is in edit, tap Send/送信/Search instead of typing again.
 5. Only use IDs in Current screen. On [NO SCREEN CHANGE] or wrong screen, use back or another element.
-6. Return done immediately once goal is achieved (never tap chat bubbles). Output ONLY JSON."""
+6. Return done immediately once goal is achieved (e.g., app already opened for a launch-only goal, or message already sent; never tap chat bubbles). Output ONLY raw JSON."""
 
         // GBNF grammar guaranteeing strict single-object JSON action output.
         private const val ACTION_GRAMMAR = """
