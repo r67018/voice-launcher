@@ -91,8 +91,8 @@ class LiteRtLmEngine(
         val convConfig = ConversationConfig(
             systemInstruction = Contents.of(systemPrompt),
             samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
-            thinkingConfig = ThinkingConfig(enableThinking = false, thinkingTokenBudget = 0),
-            maxOutputToken = maxTokens,
+            thinkingConfig = ThinkingConfig(enableThinking = true, thinkingTokenBudget = 64),
+            maxOutputToken = maxTokens + 64,
         )
         var conv: Conversation? = null
         return try {

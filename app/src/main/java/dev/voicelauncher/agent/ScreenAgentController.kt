@@ -465,8 +465,8 @@ class ScreenAgentController(
             }
         }
 
-        // Only add high-confidence phonetic chunk matches so unrelated words (e.g. song titles)
-        // never false-match random apps like "mixi2".
+        // Only add very high-confidence phonetic chunk matches so unrelated words (e.g. song titles)
+        // never false-match random apps like "mixi2" or "Nocsta".
         if (found.size < 3) {
             val chunks = goal.split(Regex("[\\s　、。,.のをでにへからで]+"))
                 .map { it.trim() }
@@ -474,8 +474,8 @@ class ScreenAgentController(
                 .take(3)
             for (chunk in chunks) {
                 val fc = appMatcher.classifyFallback(chunk, apps, limit = 1)
-                if (fc.autoLaunchApp != null || (fc.topScore >= 0.78 && fc.margin >= 0.06)) {
-                    val cand = fc.autoLaunchApp ?: fc.candidates.firstOrNull()
+                if (fc.topScore >= 0.85 && fc.margin >= 0.08) {
+                    val cand = fc.candidates.firstOrNull()
                     if (cand != null && found.size < 6) {
                         found.putIfAbsent(cand.packageName, cand)
                     }
