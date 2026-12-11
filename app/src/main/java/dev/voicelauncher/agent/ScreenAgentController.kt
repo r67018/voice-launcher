@@ -304,6 +304,13 @@ class ScreenAgentController(
                             continue
                         }
                         if (!el.editable) {
+                            if (el.clickable && !isDestructiveLabel(el.label)) {
+                                onStatus("タップ: ${el.label.take(18)}")
+                                val tapped = service.tapElement(el)
+                                history.add("type($id '${el.label.take(20)}') -> not an edit box, tapped it instead -> $tapped (now type into the edit field if one appeared)")
+                                delay(800)
+                                continue
+                            }
                             history.add("type($id '${el.label.take(20)}') -> REJECTED (not editable; use 'type' ONLY on role=edit, or tap Search first)")
                             continue
                         }
@@ -314,7 +321,7 @@ class ScreenAgentController(
                         onStatus("入力中…")
                         val ok = service.typeIntoElement(el, text)
                         history.add("type($id, '$text') -> $ok")
-                        delay(700)
+                        delay(1000)
                     }
                     "scroll" -> {
                         val dir = json.optString("dir", "down")
