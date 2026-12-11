@@ -92,15 +92,17 @@ class LiteRtLmEngine(
             systemInstruction = Contents.of(systemPrompt),
             samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
             thinkingConfig = ThinkingConfig(enableThinking = true, thinkingTokenBudget = 64),
-            maxOutputToken = maxTokens + 64,
+            maxOutputToken = maxOf(maxTokens + 256, 384),
         )
         var conv: Conversation? = null
         return try {
             conv = e.createConversation(convConfig)
             activeConversation = conv
             val msg = conv.sendMessage(userPrompt)
-            val text = msg.toString()
-            Log.i(TAG, "Step timing [$backendName]: total=${System.currentTimeMillis() - t0}ms out=${text.take(120)}")
+            val raw = msg.toString()
+            val endThought = raw.lastIndexOf("<channel|>")
+            val text = if (endThought >= 0) raw.substring(endThought + "<channel|>".length).trim() else raw.trim()
+            Log.i(TAG, "Step timing [$backendName]: total=${System.currentTimeMillis() - t0}ms rawLen=${raw.length} out=${text.take(120)}")
             text
         } catch (t: Throwable) {
             Log.e(TAG, "LiteRT-LM complete failed [$backendName]: ${t.message}")

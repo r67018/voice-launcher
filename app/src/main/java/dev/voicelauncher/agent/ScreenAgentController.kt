@@ -630,7 +630,7 @@ Rules:
 3. If target item/song is not visible and Search/検索 is shown, tap Search first instead of scrolling.
 4. Use type ONLY on role=edit. Once text is in edit, tap Send/送信/Search instead of typing again.
 5. Only use IDs in Current screen. On [NO SCREEN CHANGE] or wrong screen, use back or another element.
-6. Return done immediately once goal is achieved (e.g., app already opened for a launch-only goal, or message already sent; never tap chat bubbles). Output ONLY raw JSON."""
+6. Return done immediately once goal is achieved (e.g., app already opened for a launch-only goal, or message already sent; never tap chat bubbles). Think in at most 1 short sentence (under 15 words), then output ONLY raw JSON."""
 
         // GBNF grammar guaranteeing strict single-object JSON action output.
         private const val ACTION_GRAMMAR = """
