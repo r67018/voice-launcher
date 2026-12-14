@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="tag_skip_global_font" type="id" />
+    <item name="tag_font_role_bold" type="id" />
+    <item name="tag_applied_typeface" type="id" />
+</resources>

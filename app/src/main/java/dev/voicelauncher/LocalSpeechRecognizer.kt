@@ -21,10 +21,12 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.io.DataOutputStream
 import java.io.File
@@ -346,32 +348,7 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     vadNoiseFloor
                 }.coerceIn(0.0006f, 0.025f)
 
-                val visualGate = maxOf(vadNoiseFloor * 1.8f, 0.0035f)
-                if (vadRms <= visualGate || vadSamples.isEmpty()) {
-                    bandLevels.fill(0f)
-                } else {
-                    val ratio = vadRms / visualGate
-                    val voiceEnergy = (kotlin.math.ln(ratio.toDouble()) / kotlin.math.ln(6.5)).toFloat().coerceIn(0.15f, 1f)
-                    var maxMag = 1e-6f
-                    for (b in BAND_COEFFS.indices) {
-                        val coeff = BAND_COEFFS[b]
-                        var s1 = 0f
-                        var s2 = 0f
-                        for (i in vadSamples.indices) {
-                            val s0 = vadSamples[i] + coeff * s1 - s2
-                            s2 = s1
-                            s1 = s0
-                        }
-                        val power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).coerceAtLeast(0f)
-                        val mag = kotlin.math.sqrt(power)
-                        bandMags[b] = mag
-                        if (mag > maxMag) maxMag = mag
-                    }
-                    for (b in bandMags.indices) {
-                        val rel = kotlin.math.sqrt((bandMags[b] / maxMag).coerceIn(0f, 1f))
-                        bandLevels[b] = (voiceEnergy * BAND_WEIGHTS[b] * (0.40f + 0.60f * rel)).coerceIn(0f, 1f)
-                    }
-                }
+                computeAudioBands(vadSamples, vadRms, vadNoiseFloor, bandMags, bandLevels)
                 onAudioBands(bandLevels)
 
                 val readySegments = mutableListOf<Pair<FloatArray, FloatArray>>()
@@ -591,13 +568,53 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         }
     }.flowOn(Dispatchers.Default)
 
+    private fun computeAudioBands(
+        vadSamples: FloatArray,
+        vadRms: Float,
+        vadNoiseFloor: Float,
+        bandMags: FloatArray,
+        bandLevels: FloatArray,
+    ) {
+        val visualGate = maxOf(vadNoiseFloor * 1.8f, 0.0035f)
+        if (vadRms <= visualGate || vadSamples.isEmpty()) {
+            bandLevels.fill(0f)
+            return
+        }
+        val ratio = vadRms / visualGate
+        val voiceEnergy = (kotlin.math.ln(ratio.toDouble()) / kotlin.math.ln(6.5)).toFloat().coerceIn(0.15f, 1f)
+        var maxMag = 1e-6f
+        for (b in BAND_COEFFS.indices) {
+            val coeff = BAND_COEFFS[b]
+            var s1 = 0f
+            var s2 = 0f
+            for (i in vadSamples.indices) {
+                val s0 = vadSamples[i] + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            }
+            val power = (s1 * s1 + s2 * s2 - coeff * s1 * s2).coerceAtLeast(0f)
+            val mag = kotlin.math.sqrt(power)
+            bandMags[b] = mag
+            if (mag > maxMag) maxMag = mag
+        }
+        for (b in bandMags.indices) {
+            val rel = kotlin.math.sqrt((bandMags[b] / maxMag).coerceIn(0f, 1f))
+            bandLevels[b] = (voiceEnergy * BAND_WEIGHTS[b] * (0.40f + 0.60f * rel)).coerceIn(0f, 1f)
+        }
+    }
+
     /**
-     * Captures a single unconstrained free-form voice prompt (up to 12s, 700ms end-of-speech pause)
-     * using GTCRN + Silero VAD + Cohere unconstrained decoding for the LLM screen agent.
+     * Captures a free-form voice prompt while [isHeld] remains true (push-to-talk, up to 30s),
+     * drains a short tail after release to avoid clipping the final syllable, then decodes
+     * the captured speech with Cohere unconstrained decoding for the LLM screen agent.
      */
-    fun listenFreeform(
+    @SuppressLint("MissingPermission")
+    suspend fun recordFreeformPushToTalk(
+        isHeld: () -> Boolean,
+        useVoiceCommunication: Boolean = false,
         onAudioBands: (FloatArray) -> Unit = {},
-    ): Flow<String> = flow {
+        onRecordingStopped: () -> Unit = {},
+    ): String = withContext(Dispatchers.Default) {
         val activeEngine = requireNotNull(engine) { "TranscribeEngine not prepared" }
         val activeVad = requireNotNull(vad) { "VAD not prepared" }
         synchronized(vadLock) {
@@ -610,42 +627,71 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
             AudioFormat.ENCODING_PCM_16BIT,
         )
         val bufferSize = maxOf(minBuf, WINDOW_SIZE * 4)
+        val audioSource = if (useVoiceCommunication) {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
+        } else {
+            MediaRecorder.AudioSource.MIC
+        }
         val audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
+            audioSource,
             SAMPLE_RATE,
             AudioFormat.CHANNEL_IN_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
             bufferSize,
         )
+        if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
+            audioRecord.release()
+            Log.e(TAG, "AudioRecord failed to initialize for push-to-talk")
+            return@withContext ""
+        }
+        val aec = if (useVoiceCommunication && AcousticEchoCanceler.isAvailable()) {
+            runCatching {
+                AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply {
+                    enabled = true
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
 
         val shortBuffer = ShortArray(WINDOW_SIZE)
         val floatBuffer = FloatArray(WINDOW_SIZE)
         val hpfBuffer = FloatArray(WINDOW_SIZE)
         val bandMags = FloatArray(BAND_FREQS.size)
         val bandLevels = FloatArray(BAND_FREQS.size)
-        val maxSamples = SAMPLE_RATE * 12
+        val maxSamples = SAMPLE_RATE * PTT_MAX_DURATION_SEC
         val captured = FloatArray(maxSamples)
         var capturedLen = 0
-        val preRing = FloatArray(PRE_ROLL_SAMPLES)
-        var preWrite = 0
-        var preFilled = 0
 
         var noiseFloor = 0.0025f
+        var vadNoiseFloor = 0.0020f
         var smoothVadGain = 1.0f
         var hpfPrevX = 0f
         var hpfPrevY = 0f
-        var started = false
-        var silentSamples = 0
-        val endSilenceSamples = (SAMPLE_RATE * 0.70f).toInt()
+        var firstSpeechSample = -1
+        var lastSpeechSample = -1
+        var tailWindowsRemaining = -1
 
         synchronized(denoiserLock) {
             denoiser?.reset()
         }
         audioRecord.startRecording()
         try {
-            while (currentCoroutineContext().isActive) {
+            while (currentCoroutineContext().isActive && capturedLen < maxSamples) {
+                val heldNow = isHeld()
+                if (!heldNow) {
+                    if (tailWindowsRemaining < 0) {
+                        tailWindowsRemaining = PTT_TAIL_WINDOWS_AFTER_RELEASE
+                    }
+                    if (tailWindowsRemaining == 0) {
+                        break
+                    }
+                    tailWindowsRemaining--
+                }
+
                 val read = audioRecord.read(shortBuffer, 0, WINDOW_SIZE)
-                if (read <= 0) continue
+                if (read < 0) break
+                if (read == 0) continue
 
                 var sumSq = 0.0
                 for (i in 0 until read) {
@@ -656,6 +702,13 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     hpfPrevY = y
                     hpfBuffer[i] = y
                     sumSq += (y * y).toDouble()
+                }
+
+                val chunkStart = capturedLen
+                val toCopy = minOf(read, maxSamples - capturedLen)
+                if (toCopy > 0) {
+                    floatBuffer.copyInto(captured, destinationOffset = capturedLen, endIndex = toCopy)
+                    capturedLen += toCopy
                 }
 
                 val rms = kotlin.math.sqrt(sumSq / read).toFloat()
@@ -696,85 +749,89 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
                     }
                 }
 
-                var denSumSq = 0.0
+                var vadSumSq = 0.0
                 for (i in 0 until read) {
                     val s = vadInput[i]
-                    denSumSq += (s * s).toDouble()
+                    vadSumSq += (s * s).toDouble()
                 }
-                val denRms = kotlin.math.sqrt(denSumSq / read).toFloat()
-                val level = ((denRms / 0.10f).coerceIn(0f, 1f))
-                for (b in bandLevels.indices) {
-                    bandLevels[b] = bandLevels[b] * 0.55f + level * 0.45f
-                }
-                onAudioBands(bandLevels.copyOf())
-
-                val isSpeechNow = synchronized(vadLock) {
-                    activeVad.acceptWaveform(vadInput)
-                    while (!activeVad.empty()) {
-                        activeVad.pop()
-                    }
-                    activeVad.isSpeechDetected()
-                }
-
-                if (!started) {
-                    if (isSpeechNow) {
-                        started = true
-                        silentSamples = 0
-                        // Copy pre-roll
-                        val startIdx = if (preFilled < PRE_ROLL_SAMPLES) 0 else preWrite
-                        for (k in 0 until preFilled) {
-                            captured[capturedLen++] = preRing[(startIdx + k) % PRE_ROLL_SAMPLES]
-                        }
-                        val n = minOf(read, maxSamples - capturedLen)
-                        floatBuffer.copyInto(captured, destinationOffset = capturedLen, endIndex = n)
-                        capturedLen += n
-                    } else {
-                        for (i in 0 until read) {
-                            preRing[preWrite] = floatBuffer[i]
-                            preWrite = (preWrite + 1) % PRE_ROLL_SAMPLES
-                            if (preFilled < PRE_ROLL_SAMPLES) preFilled++
-                        }
-                    }
+                val vadRms = kotlin.math.sqrt(vadSumSq / read).toFloat()
+                vadNoiseFloor = if (vadRms < vadNoiseFloor) {
+                    vadNoiseFloor * 0.90f + vadRms * 0.10f
+                } else if (vadRms < vadNoiseFloor * 1.6f) {
+                    vadNoiseFloor * 0.985f + vadRms * 0.015f
                 } else {
-                    val n = minOf(read, maxSamples - capturedLen)
-                    if (n > 0) {
-                        floatBuffer.copyInto(captured, destinationOffset = capturedLen, endIndex = n)
-                        capturedLen += n
-                    }
-                    if (isSpeechNow) {
-                        silentSamples = 0
-                    } else {
-                        silentSamples += read
-                    }
-                    if (silentSamples >= endSilenceSamples || capturedLen >= maxSamples) {
-                        val padded = FloatArray(PAD_SAMPLES + capturedLen + PAD_SAMPLES)
-                        captured.copyInto(padded, destinationOffset = PAD_SAMPLES, endIndex = capturedLen)
-                        val gain = normalizeQuietSpeech(padded, PAD_SAMPLES, capturedLen, noiseFloor)
-                        val t0 = System.currentTimeMillis()
-                        val text = activeEngine.transcribeUnconstrained(padded, language = language).trim()
-                        val elapsed = System.currentTimeMillis() - t0
-                        lastModelTouchMs = System.currentTimeMillis()
-                        Log.d(TAG, "Cohere2Nano-Freeform (${elapsed}ms, gain=${"%.1f".format(gain)}x, ${capturedLen} samples): '$text'")
-                        runCatching { logFile.appendText("${System.currentTimeMillis()} Cohere2Nano-Freeform (${elapsed}ms): '$text'\n") }
-                        if (text.isNotEmpty()) {
-                            emit(text)
-                            break
-                        } else {
-                            // Empty decode -> reset and keep listening
-                            started = false
-                            capturedLen = 0
-                            silentSamples = 0
-                            preWrite = 0
-                            preFilled = 0
+                    vadNoiseFloor
+                }.coerceIn(0.0006f, 0.025f)
+
+                if (heldNow) {
+                    computeAudioBands(vadInput, vadRms, vadNoiseFloor, bandMags, bandLevels)
+                    onAudioBands(bandLevels)
+                }
+
+                synchronized(vadLock) {
+                    if (vad != null) {
+                        activeVad.acceptWaveform(vadInput)
+                        val speechNow = activeVad.isSpeechDetected()
+                        if (speechNow) {
+                            if (firstSpeechSample < 0) {
+                                firstSpeechSample = chunkStart
+                            }
+                            lastSpeechSample = capturedLen
+                        }
+                        while (!activeVad.empty()) {
+                            val seg = activeVad.front()
+                            val segStart = seg.start.coerceIn(0, capturedLen)
+                            val segEnd = (seg.start + seg.samples.size).coerceIn(segStart, capturedLen)
+                            if (firstSpeechSample < 0 || segStart < firstSpeechSample) {
+                                firstSpeechSample = segStart
+                            }
+                            if (segEnd > lastSpeechSample) {
+                                lastSpeechSample = segEnd
+                            }
+                            activeVad.pop()
                         }
                     }
                 }
             }
         } finally {
+            runCatching { aec?.release() }
             runCatching { audioRecord.stop() }
             audioRecord.release()
         }
-    }.flowOn(Dispatchers.Default)
+
+        currentCoroutineContext().ensureActive()
+        onRecordingStopped()
+
+        if (firstSpeechSample < 0 || lastSpeechSample <= firstSpeechSample || capturedLen < MIN_PTT_AUDIO_SAMPLES) {
+            Log.d(TAG, "Cohere2Nano-PTT skipped: no speech detected (${capturedLen * 1000L / SAMPLE_RATE}ms held)")
+            return@withContext ""
+        }
+
+        val trimStart = (firstSpeechSample - PTT_PRE_ROLL_SAMPLES).coerceAtLeast(0)
+        val trimEnd = (lastSpeechSample + PTT_POST_ROLL_SAMPLES).coerceAtMost(capturedLen)
+        val speechLen = trimEnd - trimStart
+        if (speechLen < MIN_PTT_AUDIO_SAMPLES) {
+            return@withContext ""
+        }
+
+        val padded = FloatArray(PAD_SAMPLES + speechLen + PAD_SAMPLES)
+        captured.copyInto(padded, destinationOffset = PAD_SAMPLES, startIndex = trimStart, endIndex = trimEnd)
+        val gain = normalizeQuietSpeech(padded, PAD_SAMPLES, speechLen, noiseFloor)
+        val t0 = System.currentTimeMillis()
+        val rawText = activeEngine.transcribeUnconstrained(padded, language = language).trim()
+        val elapsed = System.currentTimeMillis() - t0
+        lastModelTouchMs = System.currentTimeMillis()
+        val durMs = (speechLen * 1000L) / SAMPLE_RATE
+        val totalMs = (capturedLen * 1000L) / SAMPLE_RATE
+        Log.d(TAG, "Cohere2Nano-PTT (${elapsed}ms, gain=${"%.1f".format(gain)}x, ${durMs}ms/${totalMs}ms): '$rawText'")
+        runCatching {
+            logFile.appendText("${System.currentTimeMillis()} Cohere2Nano-PTT (${elapsed}ms, ${durMs}ms/${totalMs}ms): '$rawText'\n")
+        }
+
+        currentCoroutineContext().ensureActive()
+        val cleanedCheck = rawText.trim('。', '、', '.', ',', '!', '?', '！', '？', ' ', '　')
+        if (cleanedCheck.isEmpty()) "" else rawText
+    }
 
     private fun normalizeQuietSpeech(
         padded: FloatArray,
@@ -873,6 +930,11 @@ class LocalSpeechRecognizer(context: Context) : Closeable {
         private const val WINDOW_SIZE = 512
         private const val PAD_SAMPLES = 1000
         private const val PRE_ROLL_SAMPLES = 2400 // exact 150ms before segment.start
+        private const val PTT_PRE_ROLL_SAMPLES = 4800 // 300ms before first VAD speech sample
+        private const val PTT_POST_ROLL_SAMPLES = 4000 // 250ms after last VAD speech sample
+        private const val MIN_PTT_AUDIO_SAMPLES = 1600 // 100ms minimum trimmed audio
+        private const val PTT_MAX_DURATION_SEC = 30
+        private const val PTT_TAIL_WINDOWS_AFTER_RELEASE = 4 // ~128ms tail to avoid clipping final syllable
         private const val HISTORY_SAMPLES = 160000 // 10s circular PCM history
         private const val NOISE_GATE_RMS = 0.014f
         private val BAND_FREQS = floatArrayOf(260f, 520f, 950f, 1450f, 2100f, 1150f, 400f)

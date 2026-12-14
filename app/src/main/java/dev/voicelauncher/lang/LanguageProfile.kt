@@ -18,6 +18,12 @@ interface LanguageProfile {
     fun expandApps(apps: List<LaunchableApp>, phoneticMatcher: PhoneticMatcher): List<LaunchableApp>
 
     /**
+     * Optional language-specific search readings (e.g., Kana readings for Kanji text)
+     * used to enrich app-drawer text search without altering ASR voice candidates.
+     */
+    fun buildSearchReadings(texts: Collection<String>): Map<String, List<String>> = emptyMap()
+
+    /**
      * Optional language-specific preprocessing before eSpeak-NG IPA conversion.
      * Returns (espeakVoice, cleanedText) if handled, or null to use the universal script router.
      */

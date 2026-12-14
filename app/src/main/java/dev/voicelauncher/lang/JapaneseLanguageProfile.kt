@@ -7,6 +7,7 @@ import dev.voicelauncher.AppCatalog
 import dev.voicelauncher.LaunchableApp
 import dev.voicelauncher.PhoneticKanaGenerator
 import dev.voicelauncher.PhoneticMatcher
+import java.io.File
 import java.nio.charset.Charset
 import java.util.Locale
 
@@ -24,6 +25,9 @@ class JapaneseLanguageProfile(context: Context) : LanguageProfile {
     override val catalogLocales: List<Locale> = listOf(Locale.JAPANESE, Locale.ENGLISH)
 
     private val kanaGenerator = PhoneticKanaGenerator(context)
+    private val kanjiReadingsCacheFile = File(context.filesDir, "kanji_readings_v1.cache")
+    private val kanjiReadingsCache = HashMap<String, List<String>>()
+    private var kanjiReadingsCacheLoaded = false
     private val jaTokenizer: Tokenizer by lazy {
         val t0 = System.currentTimeMillis()
         Tokenizer().also {
@@ -35,9 +39,111 @@ class JapaneseLanguageProfile(context: Context) : LanguageProfile {
         apps: List<LaunchableApp>,
         phoneticMatcher: PhoneticMatcher,
     ): List<LaunchableApp> {
-        return runCatching { kanaGenerator.expandApps(apps, phoneticMatcher) }
+        val withStems = addJapaneseBrandStemAliases(apps)
+        return runCatching { kanaGenerator.expandApps(withStems, phoneticMatcher) }
             .onFailure { Log.e(TAG, "PhoneticKanaGenerator failed", it) }
-            .getOrDefault(apps)
+            .getOrDefault(withStems)
+    }
+
+    @Synchronized
+    override fun buildSearchReadings(texts: Collection<String>): Map<String, List<String>> {
+        val kanjiTexts = texts.asSequence()
+            .filter { hasKanji(it) }
+            .distinct()
+            .toList()
+        if (kanjiTexts.isEmpty()) return emptyMap()
+        if (!kanjiReadingsCacheLoaded) {
+            loadKanjiReadingsCache()
+            kanjiReadingsCacheLoaded = true
+        }
+        var dirty = false
+        val out = HashMap<String, List<String>>(kanjiTexts.size)
+        for (text in kanjiTexts) {
+            val cacheKey = sanitizeCacheField(text)
+            val cached = kanjiReadingsCache[cacheKey]
+            val readings = if (cached != null) {
+                cached
+            } else {
+                val computed = computeKanjiSearchReadings(text)
+                kanjiReadingsCache[cacheKey] = computed
+                dirty = true
+                computed
+            }
+            if (readings.isNotEmpty()) {
+                out[text] = readings
+            }
+        }
+        if (dirty) {
+            saveKanjiReadingsCache()
+        }
+        return out
+    }
+
+    private fun computeKanjiSearchReadings(text: String): List<String> {
+        val katakana = kanjiToKana(text).trim()
+        if (katakana.isEmpty() || katakana == text) return emptyList()
+        val out = linkedSetOf<String>()
+        out.add(katakana)
+        val hiragana = katakanaToHiragana(katakana)
+        if (hiragana.isNotEmpty() && hiragana != text) {
+            out.add(hiragana)
+        }
+        return out.toList()
+    }
+
+    private fun loadKanjiReadingsCache() {
+        if (!kanjiReadingsCacheFile.exists()) return
+        runCatching {
+            kanjiReadingsCacheFile.forEachLine { line ->
+                val idx = line.indexOf('\t')
+                if (idx > 0) {
+                    val key = line.substring(0, idx)
+                    val vals = line.substring(idx + 1).split('|').filter { it.isNotEmpty() }
+                    kanjiReadingsCache[key] = vals
+                }
+            }
+        }
+    }
+
+    private fun saveKanjiReadingsCache() {
+        runCatching {
+            kanjiReadingsCacheFile.bufferedWriter().use { w ->
+                for ((k, v) in kanjiReadingsCache) {
+                    w.write(k)
+                    w.write('\t'.code)
+                    w.write(v.joinToString("|") { sanitizeCacheValue(it) })
+                    w.newLine()
+                }
+            }
+            Log.d(TAG, "Saved kanji search readings cache (${kanjiReadingsCache.size} entries)")
+        }
+    }
+
+    /**
+     * Extracts natural Japanese brand stems (e.g. "松屋フーズ" -> "松屋", "吉野家公式" -> "吉野家")
+     * inside the Japanese language profile so shared AppCatalog stays language-agnostic.
+     */
+    private fun addJapaneseBrandStemAliases(apps: List<LaunchableApp>): List<LaunchableApp> {
+        return apps.map { app ->
+            val extra = linkedSetOf<String>()
+            for (lbl in (listOf(app.label) + app.aliases)) {
+                JA_KANJI_KATAKANA_STEM_REGEX.find(lbl)?.groupValues?.getOrNull(1)?.let { stem ->
+                    if (stem != app.label) extra.add(stem)
+                }
+                JA_OFFICIAL_SUFFIX_STEM_REGEX.find(lbl)?.groupValues?.getOrNull(1)?.let { stem ->
+                    if (stem != app.label) extra.add(stem)
+                }
+            }
+            if (extra.isEmpty()) {
+                app
+            } else {
+                val merged = (app.aliases + extra).distinct()
+                app.copy(
+                    aliases = merged,
+                    normalizedAliases = merged.map { AppCatalog.normalize(it) }.filter { it.isNotEmpty() }.toSet(),
+                )
+            }
+        }
     }
 
     override fun prepareTextForIpa(text: String): Pair<String, String>? {
@@ -133,8 +239,30 @@ class JapaneseLanguageProfile(context: Context) : LanguageProfile {
         private const val SHORT_MORA_KANA = "んンー"
         private val TOKEN_SPLIT_REGEX = Regex("[\\s・\\-_/]+")
         private val KANJI_REGEX = Regex("[\\u4E00-\\u9FFF\\u3400-\\u4DBF]+")
+        private val JA_KANJI_KATAKANA_STEM_REGEX =
+            Regex("^([\\u4E00-\\u9FFF\\u3041-\\u3096]{2,})[\\u30A1-\\u30FC]{2,}$")
+        private val JA_OFFICIAL_SUFFIX_STEM_REGEX =
+            Regex("^([\\u4E00-\\u9FFF\\u3041-\\u3096\\u30A1-\\u30FC]{2,})(?:公式アプリ|公式|アプリ|モバイル)$")
 
         private fun hasKana(s: String): Boolean = s.any { it in '\u3040'..'\u30FF' }
         private fun hasKanji(s: String): Boolean = s.any { it in '\u4E00'..'\u9FFF' || it in '\u3400'..'\u4DBF' }
+
+        private fun katakanaToHiragana(text: String): String {
+            val sb = StringBuilder(text.length)
+            for (ch in text) {
+                if (ch in '\u30A1'..'\u30F6') {
+                    sb.append((ch.code - 0x60).toChar())
+                } else {
+                    sb.append(ch)
+                }
+            }
+            return sb.toString()
+        }
+
+        private fun sanitizeCacheField(s: String): String =
+            s.replace('\t', ' ').replace('\n', ' ').replace('\r', ' ')
+
+        private fun sanitizeCacheValue(s: String): String =
+            sanitizeCacheField(s).replace('|', ' ')
     }
 }
